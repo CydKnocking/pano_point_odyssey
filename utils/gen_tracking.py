@@ -307,7 +307,16 @@ if __name__ == '__main__':
 
             h, w, _ = initial_depth.shape
 
-            inital_points, _ = read_obj_file(os.path.join(obj_root, '{}_{}.obj'.format(asset_name, str(i + 1).zfill(4))))
+            inital_obj_path = os.path.join(obj_root, '{}_{}.obj'.format(asset_name, str(i + 1).zfill(4)))
+            later_obj_path = os.path.join(obj_root, '{}_{}.obj'.format(asset_name, str(i + 2).zfill(4)))
+            inital_points, _ = read_obj_file(inital_obj_path)
+            later_points, _ = read_obj_file(later_obj_path)
+            # Tracking indices must stay valid across frames; skip topology mismatches
+            # (e.g. first-frame OBJ that accidentally merged multiple meshes).
+            if len(inital_points) != len(later_points):
+                print('skip {} frame {}: vert count {} != next frame {}'.format(
+                    asset, i + 1, len(inital_points), len(later_points)))
+                continue
             inital_K = np.loadtxt(os.path.join(cam_root, 'K_{}.txt'.format(str(i + 1).zfill(4))))
             inital_RT = np.loadtxt(os.path.join(cam_root, 'RT_{}.txt'.format(str(i + 1).zfill(4))))
             inital_RT = R3 @ R2 @ inital_RT @ R1

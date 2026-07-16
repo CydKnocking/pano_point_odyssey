@@ -38,7 +38,10 @@ print('assets_keys', assets_keys)
 for frame_nr in frames:
     bpy.context.scene.frame_set(frame_nr)
     for asset in assets_keys:
+        # Clear selection first; otherwise leftover selected meshes get merged into one OBJ.
+        bpy.ops.object.select_all(action='DESELECT')
         bpy.data.objects[asset].select_set(True)
+        bpy.context.view_layer.objects.active = bpy.data.objects[asset]
         save_asset_name = asset.replace('.', '_')
         bpy.ops.export_scene.obj(filepath=os.path.join(obj_save_dir, f'{save_asset_name}_{frame_nr:04d}.obj'),
                                  use_selection=True, use_mesh_modifiers=True,
