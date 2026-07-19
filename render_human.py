@@ -15,6 +15,8 @@ FOCAL_LENGTH = 30
 SENSOR_WIDTH = 50
 RESULOUTION_X = 960
 RESULOUTION_Y = 540
+ERP_RESOLUTION_X = 1920
+ERP_RESOLUTION_Y = 960
 
 # randomize np seed using time
 np.random.seed(int(time.time()))
@@ -43,11 +45,20 @@ class Blender_render():
                  force_num: int = 3,
                  force_interval: int = 200,
                  views: int = 1,
+                 render_erp: bool = False,
+                 num_frames: int = 300,
+                 floor_texture_path: str = None,
                  ):
         self.blender_scene = bpy.context.scene
         self.render_engine = render_engine
         self.use_gpu = use_gpu
         self.scale_factor = 10 if not use_indoor_cam else 1
+        self.render_erp = render_erp
+        self.camera_erp = None
+        # 0 or negative = render the full motion sequence
+        self.num_frames = num_frames
+        self.floor_texture_path = floor_texture_path
+
 
         self.set_render_engine()
         hdr_list = os.listdir(background_hdr_path)
@@ -79,6 +90,8 @@ class Blender_render():
         self.assets_set = []
         self.gso_force = []
         self.setup_scene()
+        if self.render_erp:
+            self.setup_erp_camera()
 
         self.activate_render_passes(normal=True, optical_flow=True, segmentation=True, uv=True)
 
@@ -87,6 +100,9 @@ class Blender_render():
         self.samples_per_pixel = samples_per_pixel
 
         self.exr_output_node = self.set_up_exr_output_node()
+        self.erp_depth_output_node = None
+        if self.render_erp:
+            self.erp_depth_output_node = self.set_up_erp_depth_output_node()
 
         self.views = views
 
@@ -94,6 +110,9 @@ class Blender_render():
         if background_hdr_path:
             print('loading hdr from:', self.background_hdr_path)
             self.load_background_hdr(self.background_hdr_path)
+
+        if self.floor_texture_path:
+            self.apply_random_floor_texture(self.floor_texture_path)
 
         # save blend file
         os.makedirs(scratch_dir, exist_ok=True)
@@ -179,6 +198,28 @@ class Blender_render():
         direction = point - cam_loc
         rot_quat = direction.to_track_quat('-Z', 'Y')
         self.camera.rotation_euler = rot_quat.to_euler()
+
+    def setup_erp_camera(self):
+        """Create an equirectangular camera that shares the perspective camera pose."""
+        if self.render_engine != 'CYCLES':
+            print('WARNING: ERP panorama requires CYCLES; skipping setup_erp_camera '
+                  '(render_engine={!r})'.format(self.render_engine))
+            self.render_erp = False
+            return
+
+        bpy.ops.object.camera_add()
+        self.camera_erp = bpy.context.object
+        self.camera_erp.name = 'CameraERP'
+        self.camera_erp.data.name = 'CameraERP'
+        self.camera_erp.data.type = 'PANO'
+        self.camera_erp.data.cycles.panorama_type = 'EQUIRECTANGULAR'
+        self.camera_erp.data.clip_end = self.camera.data.clip_end
+
+        # Follow the perspective camera pose (including baked keyframes).
+        constraint = self.camera_erp.constraints.new(type='COPY_TRANSFORMS')
+        constraint.target = self.camera
+        bpy.context.scene.camera = self.camera
+        print('ERP camera ready ({}x{})'.format(ERP_RESOLUTION_X, ERP_RESOLUTION_Y))
 
     def activate_render_passes(self,
             normal: bool = True,
@@ -405,8 +446,234 @@ class Blender_render():
     def load_background_hdr(self, background_hdr_path):
         world = bpy.context.scene.world
 
+        img = bpy.data.images.load(background_hdr_path)
         node_env = world.node_tree.nodes['Environment Texture']
-        node_env.image = bpy.data.images.load(background_hdr_path) # bpy.data.images[os.path.basename(background_hdr_path)]
+        node_env.image = img
+        # Do not project HDRI onto the ground Plane. Also hide the HDRI lower
+        # hemisphere for camera rays so buildings/terrain in the panorama are
+        # not visible past the Plane edge as a "folded" horizon.
+        self.mask_world_hdri_lower_hemisphere()
+
+    def mask_world_hdri_lower_hemisphere(self):
+        """For camera rays, replace HDRI samples below the horizon with a flat color.
+
+        Lighting / reflections still use the full HDRI. This removes the seam where
+        a finite Plane ends and the env-map ground (with buildings) would otherwise
+        appear bent along the horizon.
+        """
+        world = bpy.context.scene.world
+        if world is None or not world.use_nodes:
+            return
+        nt = world.node_tree
+        nodes, links = nt.nodes, nt.links
+
+        env = nodes.get('Environment Texture')
+        bg = nodes.get('Background')
+        if env is None or bg is None:
+            return
+
+        # Already patched?
+        if nodes.get('MixEnvCamera') is not None:
+            return
+
+        # Disconnect previous Color → Background link(s).
+        for link in list(links):
+            if link.to_node == bg and link.to_socket == bg.inputs['Color']:
+                links.remove(link)
+
+        vec_from = None
+        for link in links:
+            if link.to_node == env and link.to_socket == env.inputs['Vector']:
+                vec_from = link.from_socket
+                break
+
+        light_path = nodes.new('ShaderNodeLightPath')
+        light_path.name = 'LightPathSkyMask'
+        light_path.location = (400, 400)
+
+        sep = nodes.new('ShaderNodeSeparateXYZ')
+        sep.name = 'EnvDirSeparate'
+        sep.location = (200, 200)
+        if vec_from is not None:
+            links.new(vec_from, sep.inputs['Vector'])
+
+        # Z is up in Blender world/env space: keep HDRI for sky (Z > threshold).
+        math_gt = nodes.new('ShaderNodeMath')
+        math_gt.name = 'EnvZGreaterThan'
+        math_gt.operation = 'GREATER_THAN'
+        math_gt.inputs[1].default_value = -0.02
+        math_gt.location = (400, 200)
+        links.new(sep.outputs['Z'], math_gt.inputs[0])
+
+        mix_elev = nodes.new('ShaderNodeMixRGB')
+        mix_elev.name = 'MixEnvElevation'
+        mix_elev.location = (600, 100)
+        # Below horizon: neutral haze (not HDRI ground/buildings).
+        mix_elev.inputs['Color1'].default_value = (0.62, 0.68, 0.75, 1.0)
+        links.new(math_gt.outputs['Value'], mix_elev.inputs['Fac'])
+        links.new(env.outputs['Color'], mix_elev.inputs['Color2'])
+
+        mix_cam = nodes.new('ShaderNodeMixRGB')
+        mix_cam.name = 'MixEnvCamera'
+        mix_cam.location = (820, 50)
+        # Non-camera (lighting): full HDRI; camera: elevation-masked.
+        links.new(light_path.outputs['Is Camera Ray'], mix_cam.inputs['Fac'])
+        links.new(env.outputs['Color'], mix_cam.inputs['Color1'])
+        links.new(mix_elev.outputs['Color'], mix_cam.inputs['Color2'])
+        links.new(mix_cam.outputs['Color'], bg.inputs['Color'])
+        print('World HDRI: masked lower hemisphere for camera rays')
+
+    def enlarge_ground_plane(self, half_extent=25000.0):
+        """Grow the ground Plane so camera / ERP views do not see past its edges."""
+        plane = bpy.data.objects.get('Plane')
+        if plane is None:
+            return
+
+        cur_half = max(float(plane.dimensions.x), float(plane.dimensions.y)) * 0.5
+        if cur_half <= 1e-6:
+            return
+        if cur_half >= half_extent * 0.9:
+            print('Ground plane already large: half_extent≈{:.1f}'.format(cur_half))
+        else:
+            s = half_extent / cur_half
+            print('Enlarging ground Plane: half {:.1f} → {:.1f} ({:.1f}x)'.format(
+                cur_half, half_extent, s))
+            plane.scale = (plane.scale[0] * s, plane.scale[1] * s, plane.scale[2])
+            bpy.ops.object.select_all(action='DESELECT')
+            plane.select_set(True)
+            bpy.context.view_layer.objects.active = plane
+            bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+
+        # Far clip must cover the enlarged plane (else Cycles clips it and HDRI shows).
+        clip_end = max(float(half_extent) * 4.0, 100000.0)
+        for cam_obj in (self.camera, getattr(self, 'camera_erp', None)):
+            if cam_obj is not None and cam_obj.data is not None:
+                cam_obj.data.clip_end = max(float(cam_obj.data.clip_end), clip_end)
+        print('Camera clip_end →', clip_end)
+
+    @staticmethod
+    def _find_texture_map(tex_dir, keywords):
+        """Return first file in tex_dir whose name contains any keyword (case-insensitive)."""
+        files = sorted(os.listdir(tex_dir))
+        for kw in keywords:
+            for f in files:
+                if kw in f.lower():
+                    return os.path.join(tex_dir, f)
+        return None
+
+    def list_floor_texture_dirs(self, floor_texture_path):
+        """Folders under floor_texture_path that contain a textures/ subdir with a diffuse map."""
+        root = os.path.abspath(floor_texture_path)
+        if not os.path.isdir(root):
+            return []
+        candidates = []
+        for name in sorted(os.listdir(root)):
+            folder = os.path.join(root, name)
+            tex_dir = os.path.join(folder, 'textures')
+            if not os.path.isdir(tex_dir):
+                continue
+            if self._find_texture_map(tex_dir, ['diff', 'albedo', 'col']) is None:
+                continue
+            candidates.append(folder)
+        return candidates
+
+    def apply_random_floor_texture(self, floor_texture_path):
+        """Replace Plane material with a random PBR floor from ``data/floor_texture``.
+
+        Materials are built from ``*/textures/*_{diff,nor,rough,disp}_*`` so we do not
+        depend on opening newer (zstd) .blend files that Blender 3.3 cannot read.
+        Object coordinates keep the pattern world-locked on the static Plane.
+        """
+        plane = bpy.data.objects.get('Plane')
+        if plane is None:
+            print('WARNING: no Plane found; skip floor texture')
+            return
+
+        # Enlarge first so Object-space tiling matches the final mesh.
+        self.enlarge_ground_plane(half_extent=25000.0)
+
+        candidates = self.list_floor_texture_dirs(floor_texture_path)
+        if not candidates:
+            print('WARNING: no floor textures under', floor_texture_path)
+            return
+
+        chosen = np.random.choice(candidates)
+        tex_dir = os.path.join(chosen, 'textures')
+        mat_name = os.path.basename(chosen.rstrip('/')).replace('.blend', '')
+        print('Applying floor texture:', chosen)
+
+        diff_path = self._find_texture_map(tex_dir, ['diff', 'albedo', 'col'])
+        nor_path = self._find_texture_map(tex_dir, ['nor_gl', 'nor', 'normal'])
+        rough_path = self._find_texture_map(tex_dir, ['rough'])
+        disp_path = self._find_texture_map(tex_dir, ['disp', 'height'])
+
+        if mat_name in bpy.data.materials:
+            bpy.data.materials.remove(bpy.data.materials[mat_name])
+        mat = bpy.data.materials.new(name=mat_name)
+        mat.use_nodes = True
+        nodes = mat.node_tree.nodes
+        links = mat.node_tree.links
+        nodes.clear()
+
+        out = nodes.new('ShaderNodeOutputMaterial')
+        out.location = (800, 0)
+        bsdf = nodes.new('ShaderNodeBsdfPrincipled')
+        bsdf.location = (500, 0)
+        bsdf.inputs['Specular'].default_value = 0.2
+
+        tex_coord = nodes.new('ShaderNodeTexCoord')
+        tex_coord.location = (-900, 0)
+        mapping = nodes.new('ShaderNodeMapping')
+        mapping.location = (-700, 0)
+        # Poly Haven floors are ~2m tiles; outdoor scale_factor multiplies world size.
+        tile_meters = 2.0
+        tile_bu = tile_meters * float(self.scale_factor)
+        s = 1.0 / max(tile_bu, 1e-3)
+        mapping.inputs['Scale'].default_value = (s, s, s)
+
+        links.new(tex_coord.outputs['Object'], mapping.inputs['Vector'])
+
+        def add_image(path, label, colorspace='sRGB', loc=(0, 0)):
+            img = bpy.data.images.load(path)
+            img.colorspace_settings.name = colorspace
+            node = nodes.new('ShaderNodeTexImage')
+            node.location = loc
+            node.label = label
+            node.image = img
+            links.new(mapping.outputs['Vector'], node.inputs['Vector'])
+            return node
+
+        if diff_path:
+            diff = add_image(diff_path, 'Diffuse', 'sRGB', (-350, 200))
+            links.new(diff.outputs['Color'], bsdf.inputs['Base Color'])
+
+        if rough_path:
+            rough = add_image(rough_path, 'Roughness', 'Non-Color', (-350, -50))
+            links.new(rough.outputs['Color'], bsdf.inputs['Roughness'])
+
+        if nor_path:
+            nor = add_image(nor_path, 'Normal', 'Non-Color', (-350, -280))
+            nmap = nodes.new('ShaderNodeNormalMap')
+            nmap.location = (100, -280)
+            links.new(nor.outputs['Color'], nmap.inputs['Color'])
+            links.new(nmap.outputs['Normal'], bsdf.inputs['Normal'])
+
+        links.new(bsdf.outputs['BSDF'], out.inputs['Surface'])
+
+        if disp_path:
+            disp_tex = add_image(disp_path, 'Displacement', 'Non-Color', (-350, -500))
+            disp = nodes.new('ShaderNodeDisplacement')
+            disp.location = (500, -400)
+            # Mild bump; Plane is huge so keep scale small.
+            disp.inputs['Scale'].default_value = 0.05 * float(self.scale_factor)
+            links.new(disp_tex.outputs['Color'], disp.inputs['Height'])
+            links.new(disp.outputs['Displacement'], out.inputs['Displacement'])
+            mat.cycles.displacement_method = 'BUMP'
+
+        plane.data.materials.clear()
+        plane.data.materials.append(mat)
+        plane.is_shadow_catcher = False
+        print('Floor material ready:', mat_name, 'tile_scale={:.4f}'.format(s))
 
     def load_asset_texture(self, obj, mat_name, texture_path, normal_path=None, roughness_path=None):
         mat = bpy.data.materials.new(name=mat_name)
@@ -495,9 +762,79 @@ class Blender_render():
             self.exr_output_node.mute = False
             self.exr_output_node.base_path = str(path_prefix)
 
+    def set_up_erp_depth_output_node(self):
+        """File output for ERP radial depth (Cycles Z = distance to camera origin).
+
+        For Cycles equirectangular cameras the Z pass is the Euclidean distance from
+        the camera optical center to the hit point (not planar camera-Z). No addon
+        is required.
+        """
+        tree = bpy.context.scene.node_tree
+        links = tree.links
+
+        render_node = None
+        for node in tree.nodes:
+            if node.type == 'R_LAYERS' and getattr(node, 'layer', None) != 'AuxOutputs':
+                # Prefer the default (non-aux) render layers node that has Depth.
+                if node.outputs.get('Depth') is not None:
+                    render_node = node
+                    break
+        if render_node is None:
+            for node in tree.nodes:
+                if node.type == 'R_LAYERS' and node.outputs.get('Depth') is not None:
+                    render_node = node
+                    break
+        if render_node is None:
+            print('WARNING: could not find Depth socket for ERP depth output')
+            return None
+
+        depth_node = tree.nodes.new(type='CompositorNodeOutputFile')
+        depth_node.name = 'ERPDepthOutput'
+        depth_node.label = 'ERP Depth'
+        depth_node.format.file_format = 'OPEN_EXR'
+        depth_node.format.color_depth = '32'
+        depth_node.format.color_mode = 'RGB'
+        depth_node.file_slots.clear()
+        depth_node.file_slots.new('Image')
+        # base_path is the directory; slot path is the filename prefix → depth_0001.exr
+        depth_node.file_slots[0].path = 'depth_'
+        links.new(render_node.outputs.get('Depth'), depth_node.inputs.get('Image'))
+        depth_node.mute = True
+        return depth_node
+
+    def set_erp_depth_output_path(self, dir_path: Optional[str]):
+        """Enable/disable ERP radial-depth OpenEXR output.
+
+        dir_path example: ``.../depths_erp`` → writes ``depths_erp/depth_0001.exr``.
+        Cycles Z for equirectangular cameras is Euclidean distance to the optical center.
+        """
+        if self.erp_depth_output_node is None:
+            return
+        if dir_path is None:
+            self.erp_depth_output_node.mute = True
+        else:
+            self.erp_depth_output_node.mute = False
+            self.erp_depth_output_node.base_path = os.path.join(str(dir_path), '')
+            self.erp_depth_output_node.file_slots[0].path = 'depth_'
+
     def clear_scene(self):
         for k in bpy.data.objects.keys():
             bpy.data.objects[k].select_set(False)
+
+    def apply_num_frames_limit(self):
+        """Clamp scene.frame_end so only the first ``num_frames`` frames are used.
+
+        ``num_frames <= 0`` keeps the full sequence. Frame indices are inclusive
+        from ``frame_start`` (usually 1), so ``num_frames=300`` → frames 1..300.
+        """
+        if self.num_frames is None or self.num_frames <= 0:
+            return
+        start = bpy.context.scene.frame_start
+        desired_end = start + int(self.num_frames) - 1
+        if bpy.context.scene.frame_end > desired_end:
+            print('Limiting frames: {} → {} (num_frames={})'.format(
+                bpy.context.scene.frame_end, desired_end, self.num_frames))
+            bpy.context.scene.frame_end = desired_end
 
     def retarget_smplx2skeleton(self, mapping):
         # get source motion
@@ -519,6 +856,7 @@ class Blender_render():
         # slow down the motion
         speed_scale = self.motion_speed[motion_dataset]
         bpy.context.scene.frame_end = int(bpy.context.scene.frame_end / speed_scale)
+        self.apply_num_frames_limit()
         for fcurve in smplx_skeleton.animation_data.action.fcurves:
             for keyframe in fcurve.keyframe_points:
                 keyframe.co[0] = keyframe.co[0] / speed_scale
@@ -738,6 +1076,7 @@ class Blender_render():
         """Renders all frames (or a subset) of the animation.
         """
         print("Using scratch rendering folder: '%s'" % self.scratch_dir)
+        self.apply_num_frames_limit()
         # setup rigid world cache
         bpy.context.scene.rigidbody_world.point_cache.frame_start = 1
         bpy.context.scene.rigidbody_world.point_cache.frame_end = bpy.context.scene.frame_end + 1
@@ -749,6 +1088,8 @@ class Blender_render():
         absolute_path = os.path.abspath(self.scratch_dir)
 
         frames = range(bpy.context.scene.frame_start, bpy.context.scene.frame_end + 1)
+        print('Rendering frames {}..{} ({} frames)'.format(
+            frames[0], frames[-1], len(frames)))
 
         # add forces
         for frame_nr in frames:
@@ -820,8 +1161,19 @@ class Blender_render():
             self.bake_camera(camera_rt, frames)
 
             bpy.ops.wm.save_as_mainfile(filepath=os.path.join(absolute_path, 'scene.blend'))
+            erp_exr_prefix = os.path.join(self.scratch_dir, "exr", "frame_")
+            erp_depth_dir = os.path.join(self.scratch_dir, "depths_erp")
+            if self.render_erp:
+                os.makedirs(os.path.join(self.scratch_dir, "images_erp"), exist_ok=True)
+                os.makedirs(erp_depth_dir, exist_ok=True)
             for frame_nr in frames:
                 bpy.context.scene.frame_set(frame_nr)
+
+                bpy.context.scene.camera = self.camera
+                bpy.context.scene.render.resolution_x = RESULOUTION_X
+                bpy.context.scene.render.resolution_y = RESULOUTION_Y
+                self.set_exr_output_path(erp_exr_prefix)
+                self.set_erp_depth_output_path(None)
 
                 bpy.context.scene.render.filepath = os.path.join(
                     self.scratch_dir, "images", f"frame_{frame_nr:04d}.png")
@@ -834,6 +1186,26 @@ class Blender_render():
                 np.savetxt(os.path.join(camera_save_dir, f"RT_{frame_nr:04d}.txt"), modelview_matrix)
                 np.savetxt(os.path.join(camera_save_dir, f"K_{frame_nr:04d}.txt"), K)
                 print("Rendered frame '%s'" % bpy.context.scene.render.filepath)
+
+                if self.render_erp and self.camera_erp is not None:
+                    # ERP RGB + radial depth (Cycles Z = distance to optical center).
+                    # Mute perspective multilayer EXR; write depth-only OpenEXR instead.
+                    self.set_exr_output_path(None)
+                    self.set_erp_depth_output_path(erp_depth_dir)
+                    bpy.context.scene.camera = self.camera_erp
+                    bpy.context.scene.render.resolution_x = ERP_RESOLUTION_X
+                    bpy.context.scene.render.resolution_y = ERP_RESOLUTION_Y
+                    bpy.context.scene.render.filepath = os.path.join(
+                        self.scratch_dir, "images_erp", f"frame_{frame_nr:04d}.png")
+                    bpy.ops.render.render(animation=False, write_still=True)
+                    print("Rendered ERP frame '%s'" % bpy.context.scene.render.filepath)
+
+                    # Restore perspective camera / resolution for the next frame.
+                    bpy.context.scene.camera = self.camera
+                    bpy.context.scene.render.resolution_x = RESULOUTION_X
+                    bpy.context.scene.render.resolution_y = RESULOUTION_Y
+                    self.set_erp_depth_output_path(None)
+                    self.set_exr_output_path(erp_exr_prefix)
         else:
             # set camera poses from real camera trajectory
             camera_files = glob.glob(os.path.join(self.camera_path, '*/*.txt'))
@@ -977,6 +1349,12 @@ if __name__ == "__main__":
     parser.add_argument('--indoor', action='store_true', default=False)
     parser.add_argument('--views', type=int, default=1)
     parser.add_argument('--render_engine', type=str, default='CYCLES', choices=['BLENDER_EEVEE', 'CYCLES'])
+    parser.add_argument('--render_erp', action='store_true', default=False,
+                        help='Also render equirectangular (ERP) panoramic RGB alongside perspective frames')
+    parser.add_argument('--num_frames', type=int, default=300,
+                        help='Only generate the first N frames (1..N). Use 0 for the full sequence.')
+    parser.add_argument('--floor_texture_root', type=str, default='./data/floor_texture',
+                        help='Directory of PBR floor materials (*/textures/*_diff_*). Empty to disable.')
     args = parser.parse_args(argv)
     print("args:{0}".format(args))
 
@@ -984,11 +1362,13 @@ if __name__ == "__main__":
     output_dir = args.output_dir
     os.makedirs(output_dir, exist_ok=True)
 
+    floor_tex = args.floor_texture_root if args.floor_texture_root else None
     renderer = Blender_render(scratch_dir=output_dir, render_engine=args.render_engine, use_gpu=args.use_gpu, character_path=args.character_root, motion_path=args.motion_root,
                               camera_path=args.camera_root, background_hdr_path=args.background_hdr_path, GSO_path=args.gso_root, num_assets=args.num_assets,
                               custom_scene=args.scene_root, use_indoor_cam=args.indoor, partnet_path=args.partnet_root, use_character=args.use_character,
                               add_force=args.add_force, force_step=args.force_step, force_interval=args.force_interval, force_num=args.force_num,
-                              views=args.views)
+                              views=args.views, render_erp=args.render_erp, num_frames=args.num_frames,
+                              floor_texture_path=floor_tex)
 
     renderer.render()
 

@@ -273,14 +273,33 @@ if __name__ == '__main__':
     scene_info = json.load(open(os.path.join(args.cp_root, 'scene_info.json'), 'r'))
     assets = scene_info['assets']
     character_name = scene_info['character'] if 'character' in scene_info.keys() else None
-    character_assets = [i for i in assets if character_name in i] if character_name else []
+
+    def is_character_asset(asset: str, character: str) -> bool:
+        """Match character meshes even when mesh datablock names are shortened.
+
+        Examples that should match:
+          - character=Dragon, asset=Dragon_Wings_L  (character substring of asset)
+          - character=Ch29_nonPBR, asset=Ch29        (asset is a clean prefix of character)
+        """
+        if not character or asset == 'background':
+            return False
+        if character in asset:
+            return True
+        # Short mesh names like "Ch29" for folder "Ch29_nonPBR"
+        if asset and character.startswith(asset):
+            rest = character[len(asset):]
+            return rest == '' or rest[0] in ('_', '-', ' ')
+        return False
+
+    character_assets = [i for i in assets if is_character_asset(i, character_name)] if character_name else []
     obj_assets = [i for i in assets if i not in character_assets and i != 'background']
-    character_sampling_num = args.sampling_points // len(character_assets) if character_name else 0
-    obj_sampling_num = args.sampling_points // len(obj_assets)
+    character_sampling_num = args.sampling_points // len(character_assets) if character_assets else 0
+    obj_sampling_num = args.sampling_points // len(obj_assets) if obj_assets else 0
     print('character sampling num: {}, object sampling num: {}'.format(character_sampling_num, obj_sampling_num))
     print('character assets: ', character_assets)
     print('object assets: ', obj_assets)
-    print(args.sampling_points // len(obj_assets))
+    if obj_assets:
+        print(args.sampling_points // len(obj_assets))
     pallette = plotting.hls_palette(len(assets) + 2)
 
     # transform matrix to standard perspective camera

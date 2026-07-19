@@ -13,10 +13,18 @@ if __name__ == '__main__':
     parser.add_argument('--partnet_root', type=str, metavar='PATH', default='./data/partnet/')
     parser.add_argument('--gso_root', type=str, metavar='PATH', default='./data/GSO/')
     parser.add_argument('--background_hdr_path', type=str, default='./data/hdri/')
-    parser.add_argument('--scene_root', type=str, default='./data/blender_assets/hdri_plane.blend')
+    parser.add_argument('--scene_root', type=str,
+                        default='./data/blender_assets/hdri_plane_textured.blend',
+                        help='Outdoor scene template (use hdri_plane.blend for legacy shadow-catcher ground)')
+    parser.add_argument('--floor_texture_root', type=str, default='./data/floor_texture',
+                        help='PBR floor materials dir; random one applied to Plane each render')
     parser.add_argument('--num_assets', type=int, default=5)
     parser.add_argument('--use_gpu', default=False, action='store_true')
     parser.add_argument('--render_engine', type=str, default='CYCLES')
+    parser.add_argument('--render_erp', default=False, action='store_true',
+                        help='Also render equirectangular panoramic RGB')
+    parser.add_argument('--num_frames', type=int, default=300,
+                        help='Only generate the first N frames (1..N). Use 0 for the full sequence.')
     parser.add_argument('--force_num', type=int, default=5)
     parser.add_argument('--add_force', default=False, action='store_true')
     parser.add_argument('--force_step', type=int, default=3)
@@ -48,14 +56,17 @@ if __name__ == '__main__':
         rendering_script = 'blender --background --python {}/render_human.py \
         -- --output_dir {} --character_root {} --partnet_root {} --gso_root {} --background_hdr_path {} --scene_root {} --camera_root {} ' \
                            '--num_assets {} --render_engine {} --force_num {} ' \
-                           '--force_step {} --force_interval {} '.format(
+                           '--force_step {} --force_interval {} --num_frames {} --floor_texture_root {} '.format(
             current_path, args.output_dir, args.character_root, args.partnet_root, args.gso_root,
             args.background_hdr_path, args.scene_root, args.camera_root, args.num_assets,
-            args.render_engine, args.force_num, args.force_step, args.force_interval)
+            args.render_engine, args.force_num, args.force_step, args.force_interval,
+            args.num_frames, args.floor_texture_root)
         if args.use_gpu:
             rendering_script += ' --use_gpu'
         if args.indoor_scale:
             rendering_script += ' --indoor'
+        if args.render_erp:
+            rendering_script += ' --render_erp'
         os.system(rendering_script)
     if args.export_obj:
         obj_script = 'blender --background --python {}/utils/export_obj.py \
@@ -66,6 +77,11 @@ if __name__ == '__main__':
         exr_script = 'python -m utils.openexr_utils --data_dir {} --output_dir {} --batch_size {} --frame_idx {}'.format(
             args.output_dir, args.output_dir + '/exr_img', args.batch_size, args.frame_idx)
         os.system(exr_script)
+
+    if args.render_erp:
+        erp_depth_script = 'python -m utils.convert_erp_depth --data_dir {} --batch_size {}'.format(
+            args.output_dir, args.batch_size)
+        os.system(erp_depth_script)
 
     if args.export_tracking:
         tracking_script = 'python -m utils.gen_tracking --data_root {} --cp_root {} --sampling_points {} --sampling_scene_points {}'.format(

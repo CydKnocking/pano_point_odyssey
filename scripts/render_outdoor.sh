@@ -1,6 +1,9 @@
 #!/bin/sh
 export PATH="/home/knocking/caoyingdian/blender_3.3.0/blender-3.3.0-linux-x64:$PATH"
 
-python export_annotation_human.py --output_dir ./results/outdoor --rendering --use_gpu \
+python export_annotation_human.py --output_dir ./results/outdoor_erp --rendering --use_gpu --render_erp \
+	--scene_root ./data/blender_assets/hdri_plane.blend \
+	--floor_texture_root ./data/floor_texture \
+	--num_frames 300 \
 	--exr --export_obj \
 	--export_tracking --sampling_points 5000 --sampling_scene_points 2000
