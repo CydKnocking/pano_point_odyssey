@@ -207,7 +207,15 @@ def postprocess(
     from_dir = epath.Path(from_dir)
     data_stack = collections.defaultdict(list)
 
-    exr_frames = sorted((from_dir / "exr").glob("*.exr"))[frame_idx:]
+    exr_dir = from_dir / "exr"
+    if not exr_dir.exists():
+      raise FileNotFoundError(
+          'No exr/ directory at {}. Did Blender rendering finish?'.format(exr_dir))
+    exr_frames = sorted(exr_dir.glob("*.exr"))[frame_idx:]
+    if not exr_frames:
+      raise FileNotFoundError(
+          'No .exr frames under {} (after frame_idx={}). '
+          'Rendering likely exited before writing images/exr.'.format(exr_dir, frame_idx))
     png_frames = [from_dir / "images" / (exr_filename.stem + ".png")
                   for exr_filename in exr_frames]
     scene_info = json.load(open(from_dir / 'scene_info.json', 'r'))
@@ -233,6 +241,8 @@ def postprocess(
 
         data_stack = collections.defaultdict(list)
         frame_idx += batch_size
+    if not data_stack[return_layers[0]]:
+      return
     save_data = {key: np.stack(data_stack[key], axis=0)
                  for key in return_layers}
     if len(save_data[return_layers[0]]) > 0:

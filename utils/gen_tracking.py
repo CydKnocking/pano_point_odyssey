@@ -308,6 +308,10 @@ if __name__ == '__main__':
     R3 = np.array([[-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
 
     frames = sorted(glob.glob(os.path.join(args.cp_root, 'images', '*.png')))
+    if not frames:
+        raise FileNotFoundError(
+            'No images under {}/images. Rendering must complete before tracking.'.format(
+                args.cp_root))
 
     tracking_index_list = []
     tracking_results = []

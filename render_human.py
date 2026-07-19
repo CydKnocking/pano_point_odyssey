@@ -48,6 +48,8 @@ class Blender_render():
                  render_erp: bool = False,
                  num_frames: int = 300,
                  floor_texture_path: str = None,
+                 use_front_room: bool = True,
+                 front_scene_root: str = './data/3d-front/3D-FRONT-TEST-SCENE',
                  ):
         self.blender_scene = bpy.context.scene
         self.render_engine = render_engine
@@ -58,6 +60,14 @@ class Blender_render():
         # 0 or negative = render the full motion sequence
         self.num_frames = num_frames
         self.floor_texture_path = floor_texture_path
+        # Outdoor: optionally enclose the scene in a random 3D-FRONT room shell.
+        self.use_front_room = use_front_room and (not use_indoor_cam)
+        self.front_scene_root = front_scene_root
+        self.front_room_objs = []
+        self.front_room_root = None
+        self.front_room_source = None
+        # World-axis AABB (mins, maxs) of the static room interior used for clamping.
+        self.front_room_bounds = None
 
 
         self.set_render_engine()
@@ -113,6 +123,9 @@ class Blender_render():
 
         if self.floor_texture_path:
             self.apply_random_floor_texture(self.floor_texture_path)
+
+        if self.use_front_room:
+            self.add_random_front_room()
 
         # save blend file
         os.makedirs(scratch_dir, exist_ok=True)
@@ -442,6 +455,350 @@ class Blender_render():
             max_idx = np.argmax(distance)
             farthest_point[i] = p[max_idx]
         return farthest_point
+
+    # --- 3D-FRONT room shell -------------------------------------------------
+    _FRONT_FURNITURE_PREFIXES = (
+        'Bed_', 'Cabinet', 'Lighting', 'Sofa', 'Table', 'Chair', 'Shelf',
+        'Others_', 'TV', 'Plant', 'Appliance', 'Bath', 'Toilet', 'Guest',
+        'Children', 'Wine', 'Pier', 'Dressing', 'Nightstand', 'Desk',
+        'Bookcase', 'Wardrobe', 'Carpet', 'Curtain', 'Picture', 'Mirror',
+        'Kitchen', 'Washer', 'Refrigerator', 'Coffee', 'Lamp',
+    )
+
+    @classmethod
+    def _is_front_furniture_name(cls, name: str) -> bool:
+        base = name.split('.')[0]
+        return any(base.startswith(p) for p in cls._FRONT_FURNITURE_PREFIXES)
+
+    @staticmethod
+    def _world_bbox_minmax(objects):
+        """Axis-aligned world bbox (mins, maxs) as float64 arrays of shape (3,)."""
+        mins = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
+        maxs = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
+        n = 0
+        for obj in objects:
+            if obj is None or obj.type not in {'MESH', 'EMPTY', 'ARMATURE', 'LIGHT', 'CAMERA'}:
+                continue
+            if obj.type == 'MESH' and len(obj.data.vertices) == 0:
+                continue
+            for corner in obj.bound_box:
+                w = obj.matrix_world @ mathutils.Vector(corner)
+                mins = np.minimum(mins, np.array([w.x, w.y, w.z], dtype=np.float64))
+                maxs = np.maximum(maxs, np.array([w.x, w.y, w.z], dtype=np.float64))
+                n += 1
+        if n == 0:
+            return None, None
+        return mins, maxs
+
+    def list_front_room_glbs(self, front_scene_root: str):
+        """Return list of ``*_full.glb`` paths under 3D-FRONT-TEST-SCENE."""
+        root = os.path.abspath(front_scene_root)
+        if not os.path.isdir(root):
+            return []
+        out = []
+        for sid in os.listdir(root):
+            sp = os.path.join(root, sid)
+            if not os.path.isdir(sp):
+                continue
+            for fn in os.listdir(sp):
+                if fn.endswith('_full.glb'):
+                    out.append(os.path.join(sp, fn))
+        return out
+
+    def load_front_room_shell(self, glb_path: str):
+        """Import a ``*_full.glb`` and keep only non-furniture room shell meshes."""
+        before = set(bpy.data.objects)
+        bpy.ops.import_scene.gltf(filepath=glb_path)
+        imported = [o for o in bpy.data.objects if o not in before]
+
+        room_meshes = []
+        to_delete = []
+        for obj in imported:
+            if obj.type != 'MESH':
+                # Keep empties/armatures only if needed; drop helpers from glTF.
+                to_delete.append(obj)
+                continue
+            if self._is_front_furniture_name(obj.name):
+                to_delete.append(obj)
+            else:
+                room_meshes.append(obj)
+
+        if to_delete:
+            bpy.ops.object.select_all(action='DESELECT')
+            for obj in to_delete:
+                obj.select_set(True)
+            bpy.ops.object.delete()
+
+        if not room_meshes:
+            print('WARNING: no room shell meshes in', glb_path)
+            return None, []
+
+        root = bpy.data.objects.new('FrontRoomRoot', None)
+        bpy.context.scene.collection.objects.link(root)
+        for obj in room_meshes:
+            mw = obj.matrix_world.copy()
+            obj.parent = root
+            obj.matrix_world = mw
+            # Passive collider if rigid world already exists.
+            try:
+                if bpy.context.scene.rigidbody_world is not None and obj.rigid_body is None:
+                    bpy.context.view_layer.objects.active = obj
+                    bpy.ops.object.select_all(action='DESELECT')
+                    obj.select_set(True)
+                    bpy.ops.rigidbody.object_add()
+                    obj.rigid_body.type = 'PASSIVE'
+                    obj.rigid_body.collision_shape = 'MESH'
+                    obj.select_set(False)
+            except Exception as e:
+                print('WARNING: could not add rigid body to room mesh', obj.name, e)
+
+        print('Loaded front room shell from', glb_path,
+              'meshes:', [m.name for m in room_meshes])
+        return root, room_meshes
+
+    def align_front_room_floor_to_plane(self, root, room_meshes, plane_z: float = 0.0):
+        """Translate room so its bottom (floor) sits at ``plane_z``."""
+        mins, maxs = self._world_bbox_minmax(room_meshes)
+        if mins is None:
+            return
+        floor_z = float(mins[2])
+        dz = plane_z - floor_z
+        root.location.z += dz
+        bpy.context.view_layer.update()
+        print('Aligned front room floor: {:.4f} → {:.4f} (dz={:.4f})'.format(
+            floor_z, plane_z, dz))
+
+    def _content_objects_for_fit(self):
+        """Character / assets / lights / forces to scale into the room (not Plane/room)."""
+        objs = []
+        for obj in self.assets_set:
+            if obj is not None:
+                objs.append(obj)
+        if getattr(self, 'skeleton', None) is not None:
+            objs.append(self.skeleton)
+        if getattr(self, 'character', None) is not None:
+            for obj in self.character.objects:
+                if obj not in objs:
+                    objs.append(obj)
+        if getattr(self, 'light', None) is not None:
+            objs.append(self.light)
+        for obj in getattr(self, 'gso_force', []) or []:
+            objs.append(obj)
+        if getattr(self, 'camera', None) is not None:
+            objs.append(self.camera)
+        return objs
+
+    def fit_scene_into_front_room(self, root, room_meshes, margin: float = 0.85):
+        """Uniformly scale+translate human/assets/camera/lights into the room shell.
+
+        Uses a multi-frame content bbox so the character's animated motion also fits.
+        Also scales ``self.scale_factor`` / ``cam_loc`` / ``cam_lookat`` so later
+        ``bake_camera`` deltas stay consistent. The room itself is left fixed in world.
+        """
+        bpy.context.view_layer.update()
+        room_mins, room_maxs = self._world_bbox_minmax(room_meshes)
+        if room_mins is None:
+            return
+
+        content = self._content_objects_for_fit()
+        # Cover the full character / asset animation, not only the current frame.
+        f0 = bpy.context.scene.frame_start
+        f1 = bpy.context.scene.frame_end
+        step = max(1, (f1 - f0) // 40)
+        c_mins = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
+        c_maxs = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
+        for f in range(f0, f1 + 1, step):
+            bpy.context.scene.frame_set(f)
+            bpy.context.view_layer.update()
+            mins_f, maxs_f = self._world_bbox_minmax(content)
+            if mins_f is None:
+                continue
+            c_mins = np.minimum(c_mins, mins_f)
+            c_maxs = np.maximum(c_maxs, maxs_f)
+        bpy.context.scene.frame_set(f0)
+        bpy.context.view_layer.update()
+        if not np.isfinite(c_mins).all():
+            return
+
+        for p in (np.array(self.cam_loc, dtype=np.float64),
+                  np.array(self.cam_lookat, dtype=np.float64)):
+            c_mins = np.minimum(c_mins, p)
+            c_maxs = np.maximum(c_maxs, p)
+        # Horizontal pad reserved for in-room camera roaming (still clamped later).
+        pad = 0.5 * float(self.scale_factor)
+        c_mins[0] -= pad
+        c_mins[1] -= pad
+        c_maxs[0] += pad
+        c_maxs[1] += pad
+
+        room_size = np.maximum(room_maxs - room_mins, 1e-3)
+        content_size = np.maximum(c_maxs - c_mins, 1e-3)
+        fit = float(np.min(room_size / content_size) * margin)
+        if not np.isfinite(fit) or fit <= 0:
+            print('WARNING: invalid front-room fit scale', fit)
+            return
+
+        content_center = 0.5 * (c_mins + c_maxs)
+        room_center = 0.5 * (room_mins + room_maxs)
+        room_floor_z = float(room_mins[2])
+
+        print('Fitting scene into front room: scale={:.4f} '
+              'content_size={} room_size={}'.format(
+                  fit, np.round(content_size, 3).tolist(), np.round(room_size, 3).tolist()))
+
+        originals = {}
+        for obj in content:
+            originals[obj.name] = {
+                'wloc': np.array(obj.matrix_world.translation, dtype=np.float64),
+                'scale': np.array(obj.scale, dtype=np.float64).copy(),
+                'parent': obj.parent,
+            }
+
+        def map_world_point(p):
+            p = np.asarray(p, dtype=np.float64)
+            xy = room_center[:2] + (p[:2] - content_center[:2]) * fit
+            z = room_floor_z + (p[2] - c_mins[2]) * fit + 0.02
+            return mathutils.Vector((float(xy[0]), float(xy[1]), float(z)))
+
+        for obj in content:
+            info = originals[obj.name]
+            if info['parent'] is not None:
+                continue
+            obj.location = map_world_point(info['wloc'])
+            # Never scale cameras: non-1 camera scale makes matrix_world.inverted()
+            # a non-rigid RT and breaks multi-frame back-projection alignment.
+            if obj.type == 'CAMERA':
+                obj.scale = mathutils.Vector((1.0, 1.0, 1.0))
+            else:
+                obj.scale = mathutils.Vector(info['scale'] * fit)
+
+        # Extra safety: perspective + ERP cameras must stay unit scale.
+        for cam_obj in (self.camera, getattr(self, 'camera_erp', None)):
+            if cam_obj is not None:
+                cam_obj.scale = mathutils.Vector((1.0, 1.0, 1.0))
+
+        self.cam_loc = map_world_point(self.cam_loc)
+        self.cam_lookat = map_world_point(self.cam_lookat)
+        self.set_cam(self.cam_loc, self.cam_lookat)
+        self.scale_factor = float(self.scale_factor) * fit
+        bpy.context.scene.gravity = mathutils.Vector(bpy.context.scene.gravity) * fit
+
+        if getattr(self, 'light', None) is not None and self.light.data is not None:
+            self.light.data.energy = float(self.light.data.energy) * (fit ** 2)
+
+        for cam_obj in (self.camera, getattr(self, 'camera_erp', None)):
+            if cam_obj is not None and cam_obj.data is not None:
+                cam_obj.data.clip_end = max(float(cam_obj.data.clip_end), 500.0)
+
+        bpy.context.view_layer.update()
+        print('Front-room fit done. New scale_factor={:.4f} cam_loc={} cam_scale={}'.format(
+            self.scale_factor,
+            tuple(round(x, 3) for x in self.cam_loc),
+            tuple(self.camera.scale) if self.camera is not None else None))
+
+    def store_front_room_bounds(self, room_meshes, inset_ratio: float = 0.08):
+        """Cache a slightly inset world AABB of the room for motion clamping."""
+        mins, maxs = self._world_bbox_minmax(room_meshes)
+        if mins is None:
+            self.front_room_bounds = None
+            return
+        size = np.maximum(maxs - mins, 1e-3)
+        inset = size * float(inset_ratio)
+        # Keep a little headroom above the floor.
+        mins = mins + inset
+        maxs = maxs - inset
+        if mins[2] >= maxs[2]:
+            mid = 0.5 * (mins[2] + maxs[2])
+            mins[2], maxs[2] = mid - 0.05, mid + 0.05
+        self.front_room_bounds = (mins.astype(np.float64), maxs.astype(np.float64))
+        print('Front room clamp bounds:',
+              np.round(self.front_room_bounds[0], 3).tolist(),
+              np.round(self.front_room_bounds[1], 3).tolist())
+
+    def lock_front_room_static(self, root, room_meshes):
+        """Ensure the room shell stays fixed in world (no animation / parenting drift)."""
+        objs = [root] + list(room_meshes)
+        for obj in objs:
+            if obj is None:
+                continue
+            if obj.animation_data is not None:
+                obj.animation_data_clear()
+            obj.parent = None if obj == root else root
+            if obj != root:
+                # Keep world pose after re-parent edge cases.
+                pass
+            obj.lock_location = (True, True, True)
+            obj.lock_rotation = (True, True, True)
+            obj.lock_scale = (True, True, True)
+        # Re-parent meshes under root with world matrix preserved (root stays unparented).
+        if root is not None:
+            root.parent = None
+            for obj in room_meshes:
+                mw = obj.matrix_world.copy()
+                obj.parent = root
+                obj.matrix_world = mw
+                obj.lock_location = (True, True, True)
+                obj.lock_rotation = (True, True, True)
+                obj.lock_scale = (True, True, True)
+        bpy.context.view_layer.update()
+        print('Front room locked as static world geometry')
+
+    def clamp_to_front_room(self, point, reflect_sign=None):
+        """Clamp a world point into ``front_room_bounds``; optionally flip bounce signs."""
+        if self.front_room_bounds is None:
+            return mathutils.Vector(point), reflect_sign
+        mins, maxs = self.front_room_bounds
+        p = np.array([point[0], point[1], point[2]], dtype=np.float64)
+        if reflect_sign is None:
+            reflect_sign = np.ones(3, dtype=np.float64)
+        else:
+            reflect_sign = np.array(reflect_sign, dtype=np.float64).reshape(3).copy()
+        for i in range(3):
+            if p[i] < mins[i]:
+                p[i] = mins[i]
+                reflect_sign[i] *= -1
+            elif p[i] > maxs[i]:
+                p[i] = maxs[i]
+                reflect_sign[i] *= -1
+        return mathutils.Vector((float(p[0]), float(p[1]), float(p[2]))), reflect_sign
+
+    def add_random_front_room(self):
+        """Pick a random 3D-FRONT room shell, align floor to Plane, fit scene inside."""
+        if not self.front_scene_root:
+            return
+        glbs = self.list_front_room_glbs(self.front_scene_root)
+        if not glbs:
+            print('WARNING: no *_full.glb under', self.front_scene_root)
+            return
+
+        glb_path = np.random.choice(glbs)
+        self.front_room_source = glb_path
+        print('Adding front room:', glb_path)
+
+        root, room_meshes = self.load_front_room_shell(glb_path)
+        if root is None:
+            return
+        self.front_room_root = root
+        self.front_room_objs = room_meshes
+
+        plane = bpy.data.objects.get('Plane')
+        plane_z = float(plane.matrix_world.translation.z) if plane is not None else 0.0
+        self.align_front_room_floor_to_plane(root, room_meshes, plane_z=plane_z)
+
+        # Refresh world matrices of room children after root translate.
+        bpy.context.view_layer.update()
+        self.fit_scene_into_front_room(root, room_meshes, margin=0.80)
+        self.lock_front_room_static(root, room_meshes)
+        bpy.context.view_layer.update()
+        self.store_front_room_bounds(room_meshes, inset_ratio=0.08)
+
+        # Keep Plane visible; nudge it slightly downward to avoid z-fighting with the
+        # room floor. Content is placed on the room shell floor (higher), not on Plane.
+        if plane is not None:
+            plane.hide_render = False
+            plane.location.z = float(plane.location.z) - 0.01
+            bpy.context.view_layer.update()
+            print('Plane kept visible, shifted down by 0.01 (room floor is the contact surface)')
 
     def load_background_hdr(self, background_hdr_path):
         world = bpy.context.scene.world
@@ -1025,6 +1382,9 @@ class Blender_render():
             scale = 8 / xy_length
         elif xy_length > 10:
             scale = 10 / xy_length
+        # Inside a front room, keep trajectory compact so clamping does not dominate.
+        if self.front_room_bounds is not None:
+            scale *= 0.35
         self.camera_T[:, :2] *= scale
         trajectory_vec = (self.camera_T[-1] - self.camera_T[0]).reshape(-1)
         cam_vec = np.array(self.cam_loc)
@@ -1034,6 +1394,12 @@ class Blender_render():
         self.cam_sign = cam_sign.reshape(-1)
         time_ratio = self.camera_T.shape[0] / (frames[-1] - frames[0])
         initial_r = np.linalg.norm(cam_vec[:2])
+
+        # Seed camera inside the room if bounds exist.
+        if self.front_room_bounds is not None:
+            self.cam_loc, _ = self.clamp_to_front_room(self.cam_loc)
+            self.cam_lookat, _ = self.clamp_to_front_room(self.cam_lookat)
+            self.set_cam(self.cam_loc, self.cam_lookat)
 
         # set camera poses
         for cam_idx in range(0, self.camera_T.shape[0] - 1):
@@ -1049,23 +1415,26 @@ class Blender_render():
             delta_T = delta_T * self.cam_sign
             delta_T *= self.scale_factor
             print('delta_T', delta_T)
-            # delta_T = np.clip(delta_T, -0.2 * 1 / time_ratio * self.scale_factor, 0.2 * 1 / time_ratio * self.scale_factor).reshape(3)
             mean_location = np.mean([obj.matrix_world.translation for obj in self.assets_set if
                                      np.max(np.abs(obj.matrix_world.translation)) < 3 * self.scale_factor], axis=0)
 
-            # mean_location[:2] *= 0
             self.cam_lookat = self.cam_lookat * 0.95 + mathutils.Vector(mean_location) * 0.05
 
             self.cam_loc = self.cam_loc + mathutils.Vector([delta_T[0], delta_T[1], delta_T[2]])
-            if np.linalg.norm(np.array(self.cam_loc[:2])) < initial_r * 0.75:
-                self.cam_loc[:2] = self.cam_loc[:2] / np.linalg.norm(np.array(self.cam_loc[:2])) * initial_r * 0.75
-            cam_height_max = 3 * self.scale_factor
-            if self.cam_loc[2] > cam_height_max:
-                self.cam_loc[2] = cam_height_max
-                self.cam_sign[2] *= -1
-            if self.cam_loc[2] < 0.5 * self.scale_factor:
-                self.cam_loc[2] = 0.5 * self.scale_factor
-                self.cam_sign[2] *= -1
+            if self.front_room_bounds is None:
+                if np.linalg.norm(np.array(self.cam_loc[:2])) < initial_r * 0.75:
+                    self.cam_loc[:2] = self.cam_loc[:2] / np.linalg.norm(np.array(self.cam_loc[:2])) * initial_r * 0.75
+                cam_height_max = 3 * self.scale_factor
+                if self.cam_loc[2] > cam_height_max:
+                    self.cam_loc[2] = cam_height_max
+                    self.cam_sign[2] *= -1
+                if self.cam_loc[2] < 0.5 * self.scale_factor:
+                    self.cam_loc[2] = 0.5 * self.scale_factor
+                    self.cam_sign[2] *= -1
+            else:
+                # Keep camera + look-at inside the static world-fixed room for the whole sequence.
+                self.cam_loc, self.cam_sign = self.clamp_to_front_room(self.cam_loc, self.cam_sign)
+                self.cam_lookat, _ = self.clamp_to_front_room(self.cam_lookat)
             self.set_cam(self.cam_loc, self.cam_lookat)
             print('inserting camera keyframe {}, delta_T:{}'.format(frame_next, delta_T))
             # add camera lcoation and rotation keyframe
@@ -1139,6 +1508,8 @@ class Blender_render():
                       'assets': ['background']}
         scene_info['assets'] += [x.data.name for x in self.assets_set]
         scene_info['character'] = self.character_name
+        if getattr(self, 'front_room_source', None):
+            scene_info['front_room'] = self.front_room_source
         json.dump(scene_info, open(os.path.join(self.scratch_dir, 'scene_info.json'), 'w'))
 
         use_multiview = self.views > 1
@@ -1170,6 +1541,11 @@ class Blender_render():
                 bpy.context.scene.frame_set(frame_nr)
 
                 bpy.context.scene.camera = self.camera
+                # Unit camera scale before render+RT export (front-room fit must not scale cams).
+                for cam_obj in (self.camera, getattr(self, 'camera_erp', None)):
+                    if cam_obj is not None and any(abs(float(s) - 1.0) > 1e-6 for s in cam_obj.scale):
+                        cam_obj.scale = mathutils.Vector((1.0, 1.0, 1.0))
+                bpy.context.view_layer.update()
                 bpy.context.scene.render.resolution_x = RESULOUTION_X
                 bpy.context.scene.render.resolution_y = RESULOUTION_Y
                 self.set_exr_output_path(erp_exr_prefix)
@@ -1355,6 +1731,11 @@ if __name__ == "__main__":
                         help='Only generate the first N frames (1..N). Use 0 for the full sequence.')
     parser.add_argument('--floor_texture_root', type=str, default='./data/floor_texture',
                         help='Directory of PBR floor materials (*/textures/*_diff_*). Empty to disable.')
+    parser.add_argument('--no_front_room', action='store_true', default=False,
+                        help='Disable adding a random 3D-FRONT room shell (enabled by default for outdoor)')
+    parser.add_argument('--front_scene_root', type=str,
+                        default='./data/3d-front/3D-FRONT-TEST-SCENE',
+                        help='Root of 3D-FRONT-TEST-SCENE (rooms with *_full.glb)')
     args = parser.parse_args(argv)
     print("args:{0}".format(args))
 
@@ -1363,12 +1744,14 @@ if __name__ == "__main__":
     os.makedirs(output_dir, exist_ok=True)
 
     floor_tex = args.floor_texture_root if args.floor_texture_root else None
+    use_front = not args.no_front_room
     renderer = Blender_render(scratch_dir=output_dir, render_engine=args.render_engine, use_gpu=args.use_gpu, character_path=args.character_root, motion_path=args.motion_root,
                               camera_path=args.camera_root, background_hdr_path=args.background_hdr_path, GSO_path=args.gso_root, num_assets=args.num_assets,
                               custom_scene=args.scene_root, use_indoor_cam=args.indoor, partnet_path=args.partnet_root, use_character=args.use_character,
                               add_force=args.add_force, force_step=args.force_step, force_interval=args.force_interval, force_num=args.force_num,
                               views=args.views, render_erp=args.render_erp, num_frames=args.num_frames,
-                              floor_texture_path=floor_tex)
+                              floor_texture_path=floor_tex, use_front_room=use_front,
+                              front_scene_root=args.front_scene_root)
 
     renderer.render()
 
