@@ -175,6 +175,8 @@ run_one_seq() {
       --rendering --use_gpu --render_erp \
       --scene_root ./data/blender_assets/hdri_plane_textured.blend \
       --floor_texture_root ./data/floor_texture \
+      --wall_texture_root ./data/wall_texture \
+      --ceiling_texture_root ./data/ceiling_texture \
       --front_scene_root ./data/3d-front/3D-FRONT-TEST-SCENE \
       --num_frames 300 \
       --exr --export_obj \

@@ -48,6 +48,8 @@ class Blender_render():
                  render_erp: bool = False,
                  num_frames: int = 300,
                  floor_texture_path: str = None,
+                 wall_texture_path: str = None,
+                 ceiling_texture_path: str = None,
                  use_front_room: bool = True,
                  front_scene_root: str = './data/3d-front/3D-FRONT-TEST-SCENE',
                  ):
@@ -60,6 +62,8 @@ class Blender_render():
         # 0 or negative = render the full motion sequence
         self.num_frames = num_frames
         self.floor_texture_path = floor_texture_path
+        self.wall_texture_path = wall_texture_path
+        self.ceiling_texture_path = ceiling_texture_path
         # Outdoor: optionally enclose the scene in a random 3D-FRONT room shell.
         self.use_front_room = use_front_room and (not use_indoor_cam)
         self.front_scene_root = front_scene_root
@@ -800,6 +804,8 @@ class Blender_render():
             bpy.context.view_layer.update()
             print('Plane kept visible, shifted down by 0.01 (room floor is the contact surface)')
 
+        self.apply_front_room_textures(room_meshes)
+
     def load_background_hdr(self, background_hdr_path):
         world = bpy.context.scene.world
 
@@ -929,37 +935,93 @@ class Blender_render():
             tex_dir = os.path.join(folder, 'textures')
             if not os.path.isdir(tex_dir):
                 continue
-            if self._find_texture_map(tex_dir, ['diff', 'albedo', 'col']) is None:
+            if self._find_texture_map(tex_dir, ['diff', 'albedo', 'col', 'color', 'basecolor']) is None:
                 continue
             candidates.append(folder)
         return candidates
 
-    def apply_random_floor_texture(self, floor_texture_path):
-        """Replace Plane material with a random PBR floor from ``data/floor_texture``.
+    def list_blend_texture_files(self, texture_root):
+        """Return ``*.blend`` material files under ``texture_root/*/``."""
+        root = os.path.abspath(texture_root) if texture_root else ''
+        if not root or not os.path.isdir(root):
+            return []
+        out = []
+        for name in sorted(os.listdir(root)):
+            folder = os.path.join(root, name)
+            if not os.path.isdir(folder):
+                continue
+            for fn in sorted(os.listdir(folder)):
+                if fn.lower().endswith('.blend'):
+                    out.append(os.path.join(folder, fn))
+        return out
 
-        Materials are built from ``*/textures/*_{diff,nor,rough,disp}_*`` so we do not
-        depend on opening newer (zstd) .blend files that Blender 3.3 cannot read.
-        Object coordinates keep the pattern world-locked on the static Plane.
-        """
-        plane = bpy.data.objects.get('Plane')
-        if plane is None:
-            print('WARNING: no Plane found; skip floor texture')
-            return
+    @staticmethod
+    def _resolve_readable_blend(blend_path):
+        """Return a path Blender can open (gunzip if the file is gzip-wrapped)."""
+        import gzip
+        import tempfile
+        blend_path = os.path.abspath(blend_path)
+        with open(blend_path, 'rb') as f:
+            magic = f.read(2)
+        if magic != b'\x1f\x8b':
+            return blend_path, None
+        # Some downloads are gzip-compressed .blend files.
+        tmp = tempfile.NamedTemporaryFile(suffix='.blend', delete=False)
+        tmp_path = tmp.name
+        tmp.close()
+        with gzip.open(blend_path, 'rb') as src, open(tmp_path, 'wb') as dst:
+            dst.write(src.read())
+        return tmp_path, tmp_path
 
-        # Enlarge first so Object-space tiling matches the final mesh.
-        self.enlarge_ground_plane(half_extent=25000.0)
+    def append_material_from_blend(self, blend_path, mat_name_prefix='RoomMat'):
+        """Append the first material from a .blend (packed images included)."""
+        original = os.path.abspath(blend_path)
+        readable, tmp_path = self._resolve_readable_blend(original)
+        try:
+            with bpy.data.libraries.load(readable, link=False) as (data_from, data_to):
+                if not data_from.materials:
+                    return None
+                data_to.materials = [data_from.materials[0]]
+            mat = data_to.materials[0]
+            if mat is None:
+                return None
+            base = os.path.splitext(os.path.basename(original))[0]
+            mat.name = '{}_{}'.format(mat_name_prefix, base)[:60]
+            return mat
+        finally:
+            if tmp_path and os.path.isfile(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
-        candidates = self.list_floor_texture_dirs(floor_texture_path)
-        if not candidates:
-            print('WARNING: no floor textures under', floor_texture_path)
-            return
+    def make_random_blend_material(self, texture_root, role: str, tile_bu: float):
+        blends = self.list_blend_texture_files(texture_root)
+        if not blends:
+            print('WARNING: no .blend materials under', texture_root)
+            return None
+        order = list(blends)
+        np.random.shuffle(order)
+        last_err = None
+        for chosen in order:
+            try:
+                mat = self.append_material_from_blend(
+                    chosen, mat_name_prefix='Room{}'.format(role.title()))
+                if mat is None:
+                    continue
+                self.force_material_object_coords(mat, tile_bu=tile_bu)
+                print('Room {} texture: {}'.format(role, chosen))
+                return mat
+            except Exception as e:
+                last_err = e
+                print('WARNING: skip unreadable {} blend {}: {}'.format(role, chosen, e))
+        print('WARNING: no usable {} blends under {} (last error: {})'.format(
+            role, texture_root, last_err))
+        return None
 
-        chosen = np.random.choice(candidates)
-        tex_dir = os.path.join(chosen, 'textures')
-        mat_name = os.path.basename(chosen.rstrip('/')).replace('.blend', '')
-        print('Applying floor texture:', chosen)
-
-        diff_path = self._find_texture_map(tex_dir, ['diff', 'albedo', 'col'])
+    def build_pbr_material_from_tex_dir(self, tex_dir, mat_name, tile_bu, disp_scale=0.05):
+        """Build a Principled BSDF material from a PolyHaven-style textures/ folder."""
+        diff_path = self._find_texture_map(tex_dir, ['diff', 'albedo', 'col', 'color', 'basecolor'])
         nor_path = self._find_texture_map(tex_dir, ['nor_gl', 'nor', 'normal'])
         rough_path = self._find_texture_map(tex_dir, ['rough'])
         disp_path = self._find_texture_map(tex_dir, ['disp', 'height'])
@@ -982,12 +1044,8 @@ class Blender_render():
         tex_coord.location = (-900, 0)
         mapping = nodes.new('ShaderNodeMapping')
         mapping.location = (-700, 0)
-        # Poly Haven floors are ~2m tiles; outdoor scale_factor multiplies world size.
-        tile_meters = 2.0
-        tile_bu = tile_meters * float(self.scale_factor)
-        s = 1.0 / max(tile_bu, 1e-3)
+        s = 1.0 / max(float(tile_bu), 1e-3)
         mapping.inputs['Scale'].default_value = (s, s, s)
-
         links.new(tex_coord.outputs['Object'], mapping.inputs['Vector'])
 
         def add_image(path, label, colorspace='sRGB', loc=(0, 0)):
@@ -1003,11 +1061,9 @@ class Blender_render():
         if diff_path:
             diff = add_image(diff_path, 'Diffuse', 'sRGB', (-350, 200))
             links.new(diff.outputs['Color'], bsdf.inputs['Base Color'])
-
         if rough_path:
             rough = add_image(rough_path, 'Roughness', 'Non-Color', (-350, -50))
             links.new(rough.outputs['Color'], bsdf.inputs['Roughness'])
-
         if nor_path:
             nor = add_image(nor_path, 'Normal', 'Non-Color', (-350, -280))
             nmap = nodes.new('ShaderNodeNormalMap')
@@ -1021,17 +1077,174 @@ class Blender_render():
             disp_tex = add_image(disp_path, 'Displacement', 'Non-Color', (-350, -500))
             disp = nodes.new('ShaderNodeDisplacement')
             disp.location = (500, -400)
-            # Mild bump; Plane is huge so keep scale small.
-            disp.inputs['Scale'].default_value = 0.05 * float(self.scale_factor)
+            disp.inputs['Scale'].default_value = float(disp_scale)
             links.new(disp_tex.outputs['Color'], disp.inputs['Height'])
             links.new(disp.outputs['Displacement'], out.inputs['Displacement'])
             mat.cycles.displacement_method = 'BUMP'
 
+        return mat, s
+
+    @staticmethod
+    def force_material_object_coords(mat, tile_bu: float):
+        """Rewrite UV-based mapping to Object coords (room shells often have no UVs)."""
+        if mat is None or not mat.use_nodes:
+            return
+        nodes = mat.node_tree.nodes
+        links = mat.node_tree.links
+        s = 1.0 / max(float(tile_bu), 1e-3)
+
+        tex_coords = [n for n in nodes if n.type == 'TEX_COORD']
+        if not tex_coords:
+            tex_coord = nodes.new('ShaderNodeTexCoord')
+            tex_coord.location = (-900, 0)
+            tex_coords = [tex_coord]
+        tex_coord = tex_coords[0]
+
+        mappings = [n for n in nodes if n.type == 'MAPPING']
+        if not mappings:
+            mapping = nodes.new('ShaderNodeMapping')
+            mapping.location = (-700, 0)
+            mappings = [mapping]
+            for node in nodes:
+                if node.type == 'TEX_IMAGE' and node.inputs['Vector'].is_linked:
+                    for link in list(node.inputs['Vector'].links):
+                        links.remove(link)
+                    links.new(mapping.outputs['Vector'], node.inputs['Vector'])
+
+        for mapping in mappings:
+            mapping.inputs['Scale'].default_value = (s, s, s)
+            # Drop existing vector inputs, feed Object coords.
+            for link in list(mapping.inputs['Vector'].links):
+                links.remove(link)
+            links.new(tex_coord.outputs['Object'], mapping.inputs['Vector'])
+
+        # Any image still on UV without mapping: reconnect via first mapping.
+        mapping = mappings[0]
+        for node in nodes:
+            if node.type != 'TEX_IMAGE':
+                continue
+            vec_in = node.inputs.get('Vector')
+            if vec_in is None:
+                continue
+            if not vec_in.is_linked:
+                links.new(mapping.outputs['Vector'], vec_in)
+                continue
+            src = vec_in.links[0].from_node
+            if src.type == 'TEX_COORD' and vec_in.links[0].from_socket.name == 'UV':
+                links.remove(vec_in.links[0])
+                links.new(mapping.outputs['Vector'], vec_in)
+
+    def make_random_floor_material(self, floor_texture_path, mat_name, tile_bu, disp_scale):
+        candidates = self.list_floor_texture_dirs(floor_texture_path)
+        if not candidates:
+            print('WARNING: no floor textures under', floor_texture_path)
+            return None
+        chosen = np.random.choice(candidates)
+        tex_dir = os.path.join(chosen, 'textures')
+        print('Room/plane floor texture:', chosen)
+        mat, _ = self.build_pbr_material_from_tex_dir(
+            tex_dir, mat_name, tile_bu=tile_bu, disp_scale=disp_scale)
+        return mat
+
+    def apply_front_room_textures(self, room_meshes):
+        """Assign floor / wall / ceiling materials on room-shell faces by world normal."""
+        if not room_meshes:
+            return
+
+        # Room is human-scale after fit; tile ~1.5m in object space.
+        room_tile = 1.5
+        floor_mat = None
+        if self.floor_texture_path:
+            floor_mat = self.make_random_floor_material(
+                self.floor_texture_path,
+                mat_name='RoomFloor_{}'.format(np.random.randint(1e9)),
+                tile_bu=room_tile,
+                disp_scale=0.02)
+        wall_mat = None
+        if self.wall_texture_path:
+            wall_mat = self.make_random_blend_material(
+                self.wall_texture_path, role='wall', tile_bu=room_tile)
+        ceil_mat = None
+        if self.ceiling_texture_path:
+            ceil_mat = self.make_random_blend_material(
+                self.ceiling_texture_path, role='ceiling', tile_bu=room_tile)
+
+        # Fallback flat colors if a texture library is missing.
+        def _flat(name, color):
+            if name in bpy.data.materials:
+                return bpy.data.materials[name]
+            m = bpy.data.materials.new(name=name)
+            m.use_nodes = True
+            bsdf = m.node_tree.nodes.get('Principled BSDF')
+            if bsdf is not None:
+                bsdf.inputs['Base Color'].default_value = (*color, 1.0)
+            return m
+
+        if floor_mat is None:
+            floor_mat = _flat('RoomFloorFlat', (0.55, 0.55, 0.5))
+        if wall_mat is None:
+            wall_mat = _flat('RoomWallFlat', (0.85, 0.85, 0.82))
+        if ceil_mat is None:
+            ceil_mat = _flat('RoomCeilingFlat', (0.92, 0.92, 0.9))
+
+        mins, maxs = self._world_bbox_minmax(room_meshes)
+        mid_z = 0.5 * (float(mins[2]) + float(maxs[2])) if mins is not None else 0.0
+
+        for obj in room_meshes:
+            if obj is None or obj.type != 'MESH' or obj.data is None:
+                continue
+            me = obj.data
+            # Ensure a clean 3-slot layout: 0=floor, 1=wall, 2=ceiling.
+            me.materials.clear()
+            me.materials.append(floor_mat)
+            me.materials.append(wall_mat)
+            me.materials.append(ceil_mat)
+
+            mw = obj.matrix_world
+            rot = mw.to_3x3()
+            for poly in me.polygons:
+                n = (rot @ poly.normal).normalized()
+                center = mw @ poly.center
+                if abs(n.z) >= 0.7:
+                    # Horizontal face: lower half → floor, upper → ceiling
+                    # (handles flipped normals on thin slabs).
+                    poly.material_index = 0 if center.z <= mid_z else 2
+                else:
+                    poly.material_index = 1
+
+        print('Applied room shell textures '
+              '(floor={!r}, wall={!r}, ceiling={!r})'.format(
+                  floor_mat.name, wall_mat.name, ceil_mat.name))
+
+    def apply_random_floor_texture(self, floor_texture_path):
+        """Replace Plane material with a random PBR floor from ``data/floor_texture``.
+
+        Materials are built from ``*/textures/*_{diff,nor,rough,disp}_*`` so we do not
+        depend on opening newer (zstd) .blend files that Blender 3.3 cannot read.
+        Object coordinates keep the pattern world-locked on the static Plane.
+        """
+        plane = bpy.data.objects.get('Plane')
+        if plane is None:
+            print('WARNING: no Plane found; skip floor texture')
+            return
+
+        # Enlarge first so Object-space tiling matches the final mesh.
+        self.enlarge_ground_plane(half_extent=25000.0)
+
+        # Poly Haven floors are ~2m tiles; outdoor scale_factor multiplies world size.
+        tile_bu = 2.0 * float(self.scale_factor)
+        mat = self.make_random_floor_material(
+            floor_texture_path,
+            mat_name='GroundPlaneFloor',
+            tile_bu=tile_bu,
+            disp_scale=0.05 * float(self.scale_factor))
+        if mat is None:
+            return
+
         plane.data.materials.clear()
         plane.data.materials.append(mat)
         plane.is_shadow_catcher = False
-        print('Floor material ready:', mat_name, 'tile_scale={:.4f}'.format(s))
-
+        print('Floor material ready:', mat.name)
     def load_asset_texture(self, obj, mat_name, texture_path, normal_path=None, roughness_path=None):
         mat = bpy.data.materials.new(name=mat_name)
 
@@ -1731,6 +1944,10 @@ if __name__ == "__main__":
                         help='Only generate the first N frames (1..N). Use 0 for the full sequence.')
     parser.add_argument('--floor_texture_root', type=str, default='./data/floor_texture',
                         help='Directory of PBR floor materials (*/textures/*_diff_*). Empty to disable.')
+    parser.add_argument('--wall_texture_root', type=str, default='./data/wall_texture',
+                        help='Directory of wall materials (*/**/*.blend with packed maps). Empty to disable.')
+    parser.add_argument('--ceiling_texture_root', type=str, default='./data/ceiling_texture',
+                        help='Directory of ceiling materials (*/**/*.blend). Empty to disable.')
     parser.add_argument('--no_front_room', action='store_true', default=False,
                         help='Disable adding a random 3D-FRONT room shell (enabled by default for outdoor)')
     parser.add_argument('--front_scene_root', type=str,
@@ -1744,13 +1961,16 @@ if __name__ == "__main__":
     os.makedirs(output_dir, exist_ok=True)
 
     floor_tex = args.floor_texture_root if args.floor_texture_root else None
+    wall_tex = args.wall_texture_root if args.wall_texture_root else None
+    ceiling_tex = args.ceiling_texture_root if args.ceiling_texture_root else None
     use_front = not args.no_front_room
     renderer = Blender_render(scratch_dir=output_dir, render_engine=args.render_engine, use_gpu=args.use_gpu, character_path=args.character_root, motion_path=args.motion_root,
                               camera_path=args.camera_root, background_hdr_path=args.background_hdr_path, GSO_path=args.gso_root, num_assets=args.num_assets,
                               custom_scene=args.scene_root, use_indoor_cam=args.indoor, partnet_path=args.partnet_root, use_character=args.use_character,
                               add_force=args.add_force, force_step=args.force_step, force_interval=args.force_interval, force_num=args.force_num,
                               views=args.views, render_erp=args.render_erp, num_frames=args.num_frames,
-                              floor_texture_path=floor_tex, use_front_room=use_front,
+                              floor_texture_path=floor_tex, wall_texture_path=wall_tex, ceiling_texture_path=ceiling_tex,
+                              use_front_room=use_front,
                               front_scene_root=args.front_scene_root)
 
     renderer.render()

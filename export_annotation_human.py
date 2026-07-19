@@ -64,7 +64,11 @@ if __name__ == '__main__':
                         default='./data/blender_assets/hdri_plane_textured.blend',
                         help='Outdoor scene template (use hdri_plane.blend for legacy shadow-catcher ground)')
     parser.add_argument('--floor_texture_root', type=str, default='./data/floor_texture',
-                        help='PBR floor materials dir; random one applied to Plane each render')
+                        help='PBR floor materials dir; random one applied to Plane / room floor')
+    parser.add_argument('--wall_texture_root', type=str, default='./data/wall_texture',
+                        help='Wall materials dir (*/**/*.blend); random one for room walls')
+    parser.add_argument('--ceiling_texture_root', type=str, default='./data/ceiling_texture',
+                        help='Ceiling materials dir (*/**/*.blend); random one for room ceiling')
     parser.add_argument('--no_front_room', action='store_true', default=False,
                         help='Disable random 3D-FRONT room shell (on by default for outdoor)')
     parser.add_argument('--front_scene_root', type=str,
@@ -108,11 +112,12 @@ if __name__ == '__main__':
         -- --output_dir {} --character_root {} --partnet_root {} --gso_root {} --background_hdr_path {} --scene_root {} --camera_root {} ' \
                            '--num_assets {} --render_engine {} --force_num {} ' \
                            '--force_step {} --force_interval {} --num_frames {} --floor_texture_root {} ' \
-                           '--front_scene_root {} '.format(
+                           '--wall_texture_root {} --ceiling_texture_root {} --front_scene_root {} '.format(
             current_path, args.output_dir, args.character_root, args.partnet_root, args.gso_root,
             args.background_hdr_path, args.scene_root, args.camera_root, args.num_assets,
             args.render_engine, args.force_num, args.force_step, args.force_interval,
-            args.num_frames, args.floor_texture_root, args.front_scene_root)
+            args.num_frames, args.floor_texture_root, args.wall_texture_root,
+            args.ceiling_texture_root, args.front_scene_root)
         if args.use_gpu:
             rendering_script += ' --use_gpu'
         if args.indoor_scale:
