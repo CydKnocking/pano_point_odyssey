@@ -805,6 +805,95 @@ class Blender_render():
             print('Plane kept visible, shifted down by 0.01 (room floor is the contact surface)')
 
         self.apply_front_room_textures(room_meshes)
+        self.boost_front_room_lighting(room_meshes)
+
+    def boost_front_room_lighting(self, room_meshes, grid_n: int = 2):
+        """Brighten an enclosed front-room by repositioning / adding ceiling lights.
+
+        Does **not** make the ceiling material emissive (that overexposes easily).
+        Instead:
+          1. Move the main Area light under the ceiling, enlarge it, raise energy floor.
+          2. Spawn a small grid of soft Area lights under the ceiling for even fill.
+        """
+        mins, maxs = self._world_bbox_minmax(room_meshes)
+        if mins is None:
+            return
+
+        size_xy = np.maximum(maxs[:2] - mins[:2], 1e-3)
+        height = float(max(maxs[2] - mins[2], 1e-3))
+        cx = 0.5 * (mins[0] + maxs[0])
+        cy = 0.5 * (mins[1] + maxs[1])
+        # Slightly below the ceiling so lights shine down into the room.
+        cz = float(maxs[2]) - 0.05 * height
+        area_scale = max(float(np.prod(size_xy)) / 4.0, 1.0)
+
+        def _parent_to_room(obj):
+            if getattr(self, 'front_room_root', None) is None:
+                return
+            mw = obj.matrix_world.copy()
+            obj.parent = self.front_room_root
+            obj.matrix_world = mw
+
+        # --- main Area light ---
+        if getattr(self, 'light', None) is not None and self.light.data is not None:
+            self.light.location = mathutils.Vector((float(cx), float(cy), float(cz)))
+            self.light.rotation_euler = mathutils.Euler((0.0, 0.0, 0.0), 'XYZ')
+            # Softer floor than before — rooms were coming out a bit bright.
+            min_energy = 35.0 * area_scale
+            self.light.data.energy = max(float(self.light.data.energy), min_energy)
+            # Cap light panel to ≤10% of room floor area (keep room aspect ratio):
+            # (k*W)*(k*H) = 0.1*W*H  →  k = sqrt(0.1).
+            k = float(np.sqrt(0.10))
+            main_w = float(size_xy[0] * k)
+            main_h = float(size_xy[1] * k)
+            try:
+                self.light.data.shape = 'RECTANGLE'
+                self.light.data.size = main_w
+                self.light.data.size_y = main_h
+            except Exception:
+                self.light.data.size = float(max(main_w, main_h))
+            _parent_to_room(self.light)
+            print('Front-room Area light → energy={:.1f} size=({:.2f},{:.2f}) '
+                  '(~{:.0f}% room area)'.format(
+                      self.light.data.energy, main_w, main_h, 100.0 * k * k))
+
+        # --- grid of soft fill lights under the ceiling ---
+        # 2x2 by default; inset from walls so lights stay inside the room volume.
+        n = max(int(grid_n), 1)
+        inset = 0.18
+        xs = np.linspace(mins[0] + inset * size_xy[0], maxs[0] - inset * size_xy[0], n)
+        ys = np.linspace(mins[1] + inset * size_xy[1], maxs[1] - inset * size_xy[1], n)
+        cell_w = float(size_xy[0] * (1.0 - 2 * inset) / max(n, 1))
+        cell_h = float(size_xy[1] * (1.0 - 2 * inset) / max(n, 1))
+        # Split a modest budget across grid cells.
+        fill_energy = (15.0 * area_scale) / float(n * n)
+        # Each fill panel ~ half a cell, still small overall.
+        fill_w = max(cell_w * 0.35, 0.1)
+        fill_h = max(cell_h * 0.35, 0.1)
+
+        self.front_room_fill_lights = []
+        for i, x in enumerate(xs):
+            for j, y in enumerate(ys):
+                bpy.ops.object.light_add(
+                    type='AREA',
+                    align='WORLD',
+                    location=mathutils.Vector((float(x), float(y), float(cz))),
+                )
+                fill = bpy.context.object
+                fill.name = 'RoomCeilFill_{}_{}'.format(i, j)
+                fill.data.energy = float(fill_energy)
+                try:
+                    fill.data.shape = 'RECTANGLE'
+                    fill.data.size = fill_w
+                    fill.data.size_y = fill_h
+                except Exception:
+                    fill.data.size = max(fill_w, fill_h)
+                fill.rotation_euler = mathutils.Euler((0.0, 0.0, 0.0), 'XYZ')
+                _parent_to_room(fill)
+                self.front_room_fill_lights.append(fill)
+
+        print('Added {} ceiling-grid Area lights (each energy≈{:.1f})'.format(
+            n * n, fill_energy))
 
     def load_background_hdr(self, background_hdr_path):
         world = bpy.context.scene.world
@@ -1628,10 +1717,25 @@ class Blender_render():
             delta_T = delta_T * self.cam_sign
             delta_T *= self.scale_factor
             print('delta_T', delta_T)
-            mean_location = np.mean([obj.matrix_world.translation for obj in self.assets_set if
-                                     np.max(np.abs(obj.matrix_world.translation)) < 3 * self.scale_factor], axis=0)
-
-            self.cam_lookat = self.cam_lookat * 0.95 + mathutils.Vector(mean_location) * 0.05
+            # Soft-track look-at toward asset centroid. Outdoor uses a distance
+            # gate; inside a front room that gate is often empty (fit shrinks
+            # scale_factor / moves content), so fall back to all assets / keep lookat.
+            asset_locs = []
+            for obj in self.assets_set:
+                if obj is None:
+                    continue
+                t = np.array(obj.matrix_world.translation, dtype=np.float64)
+                if self.front_room_bounds is not None:
+                    asset_locs.append(t)
+                elif np.max(np.abs(t)) < 3 * self.scale_factor:
+                    asset_locs.append(t)
+            if asset_locs:
+                mean_location = np.mean(asset_locs, axis=0)
+                if np.isfinite(mean_location).all():
+                    self.cam_lookat = (
+                        self.cam_lookat * 0.95
+                        + mathutils.Vector(mean_location.tolist()) * 0.05
+                    )
 
             self.cam_loc = self.cam_loc + mathutils.Vector([delta_T[0], delta_T[1], delta_T[2]])
             if self.front_room_bounds is None:
