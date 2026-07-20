@@ -170,10 +170,11 @@ run_one_seq() {
   # Propagate termination to children of this worker shell (python / blender).
   trap 'exit 143' INT TERM
 
+  # Same flags as scripts/render_outdoor.sh (3D-FRONT room + floor/wall/ceiling textures).
   if python export_annotation_human.py \
       --output_dir "$out_dir" \
       --rendering --use_gpu --render_erp \
-      --scene_root ./data/blender_assets/hdri_plane_textured.blend \
+      --scene_root ./data/blender_assets/hdri_plane.blend \
       --floor_texture_root ./data/floor_texture \
       --wall_texture_root ./data/wall_texture \
       --ceiling_texture_root ./data/ceiling_texture \
