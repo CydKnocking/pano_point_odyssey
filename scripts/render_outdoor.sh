@@ -7,6 +7,7 @@ python export_annotation_human.py --output_dir ./results/outdoor_erp --rendering
 	--wall_texture_root ./data/wall_texture \
 	--ceiling_texture_root ./data/ceiling_texture \
 	--front_scene_root ./data/3d-front/3D-FRONT-TEST-SCENE \
+	--num_assets 8 \
 	--num_frames 300 \
 	--exr --export_obj \
 	--export_tracking --sampling_points 5000 --sampling_scene_points 2000

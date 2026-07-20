@@ -73,7 +73,7 @@ if __name__ == '__main__':
                         help='Disable random 3D-FRONT room shell (on by default for outdoor)')
     parser.add_argument('--front_scene_root', type=str,
                         default='./data/3d-front/3D-FRONT-TEST-SCENE')
-    parser.add_argument('--num_assets', type=int, default=5)
+    parser.add_argument('--num_assets', type=int, default=8)
     parser.add_argument('--use_gpu', default=False, action='store_true')
     parser.add_argument('--render_engine', type=str, default='CYCLES')
     parser.add_argument('--render_erp', default=False, action='store_true',

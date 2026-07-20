@@ -2037,7 +2037,7 @@ if __name__ == "__main__":
     parser.add_argument('--force_interval', type=int, default=120)
     parser.add_argument('--force_num', type=int, default=3)
     parser.add_argument('--add_force', action='store_true', default=False)
-    parser.add_argument('--num_assets', type=int, default=5)
+    parser.add_argument('--num_assets', type=int, default=8)
     parser.add_argument('--use_gpu', action='store_true', default=False)
     parser.add_argument('--indoor', action='store_true', default=False)
     parser.add_argument('--views', type=int, default=1)
