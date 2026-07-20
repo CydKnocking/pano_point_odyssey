@@ -273,6 +273,10 @@ if __name__ == '__main__':
     scene_info = json.load(open(os.path.join(args.cp_root, 'scene_info.json'), 'r'))
     assets = scene_info['assets']
     character_name = scene_info['character'] if 'character' in scene_info.keys() else None
+    if isinstance(character_name, str) or character_name is None:
+        character_names = [character_name] if character_name else []
+    else:
+        character_names = list(character_name)
 
     def is_character_asset(asset: str, character: str) -> bool:
         """Match character meshes even when mesh datablock names are shortened.
@@ -291,7 +295,12 @@ if __name__ == '__main__':
             return rest == '' or rest[0] in ('_', '-', ' ')
         return False
 
-    character_assets = [i for i in assets if is_character_asset(i, character_name)] if character_name else []
+    character_assets = []
+    if character_names:
+        character_assets = [
+            i for i in assets
+            if any(is_character_asset(i, c) for c in character_names)
+        ]
     obj_assets = [i for i in assets if i not in character_assets and i != 'background']
     character_sampling_num = args.sampling_points // len(character_assets) if character_assets else 0
     obj_sampling_num = args.sampling_points // len(obj_assets) if obj_assets else 0

@@ -74,6 +74,8 @@ if __name__ == '__main__':
     parser.add_argument('--front_scene_root', type=str,
                         default='./data/3d-front/3D-FRONT-TEST-SCENE')
     parser.add_argument('--num_assets', type=int, default=8)
+    parser.add_argument('--num_characters', type=int, default=3,
+                        help='Number of human characters to spawn')
     parser.add_argument('--use_gpu', default=False, action='store_true')
     parser.add_argument('--render_engine', type=str, default='CYCLES')
     parser.add_argument('--render_erp', default=False, action='store_true',
@@ -110,11 +112,12 @@ if __name__ == '__main__':
     if args.rendering:
         rendering_script = 'blender --background --python {}/render_human.py \
         -- --output_dir {} --character_root {} --partnet_root {} --gso_root {} --background_hdr_path {} --scene_root {} --camera_root {} ' \
-                           '--num_assets {} --render_engine {} --force_num {} ' \
+                           '--num_assets {} --num_characters {} --render_engine {} --force_num {} ' \
                            '--force_step {} --force_interval {} --num_frames {} --floor_texture_root {} ' \
                            '--wall_texture_root {} --ceiling_texture_root {} --front_scene_root {} '.format(
             current_path, args.output_dir, args.character_root, args.partnet_root, args.gso_root,
             args.background_hdr_path, args.scene_root, args.camera_root, args.num_assets,
+            args.num_characters,
             args.render_engine, args.force_num, args.force_step, args.force_interval,
             args.num_frames, args.floor_texture_root, args.wall_texture_root,
             args.ceiling_texture_root, args.front_scene_root)

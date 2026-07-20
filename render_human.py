@@ -36,6 +36,7 @@ class Blender_render():
                  use_denoising=True,
                  samples_per_pixel=128,
                  num_assets=2,
+                 num_characters=3,
                  background_hdr_path=None,
                  custom_scene=None,
                  use_gpu: bool = False,
@@ -83,6 +84,11 @@ class Blender_render():
         self.partnet_path = partnet_path
         self.character_path = character_path
         self.use_character = use_character
+        self.num_characters = max(int(num_characters), 1)
+        self.characters = []          # collections
+        self.skeletons = []           # armatures
+        self.character_names = []     # source folder / blend names
+        self.character_mesh_groups = []  # per-character mesh lists
         self.motion_path = motion_path
         self.GSO_path = GSO_path
         self.camera_path = camera_path
@@ -280,40 +286,114 @@ class Blender_render():
             if segmentation:
                 aux_view_layer.cycles.pass_crypto_depth = 2
 
+    def load_one_character(self, character):
+        """Append one character collection; return (collection, skeleton, mesh_list).
+
+        Safe for loading the same character multiple times (Blender renames duplicates).
+        """
+        character_collection_path = os.path.join(
+            self.character_path, character, '{}.blend'.format(character), 'Collection')
+        before_objs = set(bpy.data.objects)
+        before_colls = set(bpy.data.collections)
+        bpy.ops.wm.append(directory=character_collection_path, filename=character)
+
+        new_colls = [c for c in bpy.data.collections if c not in before_colls]
+        if new_colls:
+            collection = new_colls[0]
+        elif character in bpy.data.collections:
+            collection = bpy.data.collections[character]
+        else:
+            # Fallback: collection that gained new objects
+            collection = None
+            for coll in bpy.data.collections:
+                if any(o not in before_objs for o in coll.objects):
+                    collection = coll
+                    break
+        if collection is None:
+            raise RuntimeError('Failed to append character collection: {}'.format(character))
+
+        new_objs = [o for o in bpy.data.objects if o not in before_objs]
+        skeleton = None
+        for obj in new_objs:
+            if obj.type == 'ARMATURE':
+                skeleton = obj
+                break
+        if skeleton is None:
+            # Prefer armature parented in this collection
+            for obj in collection.objects:
+                if obj.type == 'ARMATURE':
+                    skeleton = obj
+                    break
+        if skeleton is None:
+            raise RuntimeError('No armature found for character {}'.format(character))
+
+        meshes = []
+        for obj in collection.objects:
+            if (not obj.hide_render and obj.type == 'MESH'
+                    and obj.name in bpy.data.objects.keys()):
+                meshes.append(obj)
+        return collection, skeleton, meshes
+
     def load_assets(self):
-        # load character
+        # load one or more characters
         character_list = os.listdir(self.character_path)
         character_list = [c for c in character_list if os.path.isdir(os.path.join(self.character_path, c))]
-        character = np.random.choice(character_list) if self.use_character is None else self.use_character
-        self.character_name = character
-        character_collection_path = os.path.join(self.character_path, character, '{}.blend'.format(character),
-                                                 'Collection')
+        if not character_list and self.use_character is None:
+            raise RuntimeError('No characters found under {}'.format(self.character_path))
 
-        bpy.ops.wm.append(directory=character_collection_path, filename=character)
-        character_collection = bpy.data.collections[character]
-        self.character = character_collection
-        self.skeleton = bpy.data.objects['skeleton_' + character]
+        n_chars = self.num_characters
+        if self.use_character is not None:
+            chosen = [self.use_character] * n_chars
+        elif len(character_list) >= n_chars:
+            chosen = list(np.random.choice(character_list, size=n_chars, replace=False))
+        else:
+            chosen = list(np.random.choice(character_list, size=n_chars, replace=True))
 
-        bone_mapping_path = os.path.join(self.character_path, character, 'bone_mapping.json')
-        bone_mapping = json.load(open(bone_mapping_path, 'r'))
-        # add visible mesh objs in character collection to assets_set
-        for obj in character_collection.objects:
-            if not obj.hide_render and obj.name in bpy.data.objects.keys() and bpy.data.objects[obj.name].type == 'MESH':
+        # Spread characters on a circle so they do not spawn on top of each other
+        # (front-room fit will later scale the whole group into the room).
+        spread_r = 1.8 * float(self.scale_factor)
+        for ci, character in enumerate(chosen):
+            print('Loading character {}/{}: {}'.format(ci + 1, n_chars, character))
+            collection, skeleton, meshes = self.load_one_character(character)
+            bone_mapping_path = os.path.join(self.character_path, character, 'bone_mapping.json')
+            bone_mapping = json.load(open(bone_mapping_path, 'r'))
+
+            # First character still owns legacy attributes used elsewhere.
+            if ci == 0:
+                self.character = collection
+                self.skeleton = skeleton
+                self.character_name = character
+
+            self.characters.append(collection)
+            self.skeletons.append(skeleton)
+            self.character_names.append(character)
+            self.character_mesh_groups.append(meshes)
+            for obj in meshes:
                 self.assets_set.append(obj)
 
-        self.retarget_smplx2skeleton(bone_mapping)
+            self.retarget_smplx2skeleton(
+                bone_mapping, skeleton=skeleton, character_meshes=meshes,
+                set_frame_end=(ci == 0))
 
-        bpy.ops.object.select_all(action='DESELECT')
-        # select all objects in the collection
-        for obj in character_collection.objects:
-            obj.select_set(True)
-        # add scale
-        bpy.ops.transform.resize(value=(self.scale_factor * 1.2, self.scale_factor * 1.2, self.scale_factor * 1.2),
-                                 orient_type='GLOBAL',
-                                 orient_matrix=((1, 0, 0), (0, 1, 0), (0, 0, 1)), orient_matrix_type='GLOBAL',
-                                 mirror=False, use_proportional_edit=False, proportional_edit_falloff='SMOOTH',
-                                 proportional_size=1, use_proportional_connected=False,
-                                 use_proportional_projected=False)
+            bpy.ops.object.select_all(action='DESELECT')
+            for obj in collection.objects:
+                obj.select_set(True)
+            bpy.ops.transform.resize(
+                value=(self.scale_factor * 1.2, self.scale_factor * 1.2, self.scale_factor * 1.2),
+                orient_type='GLOBAL',
+                orient_matrix=((1, 0, 0), (0, 1, 0), (0, 0, 1)), orient_matrix_type='GLOBAL',
+                mirror=False, use_proportional_edit=False, proportional_edit_falloff='SMOOTH',
+                proportional_size=1, use_proportional_connected=False,
+                use_proportional_projected=False)
+
+            # Offset on the ground plane (keep Z).
+            ang = 2.0 * np.pi * ci / float(n_chars)
+            ox = spread_r * float(np.cos(ang))
+            oy = spread_r * float(np.sin(ang))
+            skeleton.location.x += ox
+            skeleton.location.y += oy
+            bpy.context.view_layer.update()
+            print('Character {!r} placed at offset ({:.2f}, {:.2f})'.format(character, ox, oy))
 
         # add objects
         GSO_assets = os.listdir(self.GSO_path)
@@ -578,8 +658,17 @@ class Blender_render():
         for obj in self.assets_set:
             if obj is not None:
                 objs.append(obj)
-        if getattr(self, 'skeleton', None) is not None:
+        for skel in getattr(self, 'skeletons', None) or []:
+            if skel is not None and skel not in objs:
+                objs.append(skel)
+        if getattr(self, 'skeleton', None) is not None and self.skeleton not in objs:
             objs.append(self.skeleton)
+        for coll in getattr(self, 'characters', None) or []:
+            if coll is None:
+                continue
+            for obj in coll.objects:
+                if obj not in objs:
+                    objs.append(obj)
         if getattr(self, 'character', None) is not None:
             for obj in self.character.objects:
                 if obj not in objs:
@@ -1495,7 +1584,13 @@ class Blender_render():
                 bpy.context.scene.frame_end, desired_end, self.num_frames))
             bpy.context.scene.frame_end = desired_end
 
-    def retarget_smplx2skeleton(self, mapping):
+    def retarget_smplx2skeleton(self, mapping, skeleton=None, character_meshes=None,
+                                 set_frame_end: bool = True):
+        skeleton = skeleton if skeleton is not None else self.skeleton
+        character_meshes = character_meshes if character_meshes is not None else [
+            o for o in self.assets_set if o is not None and o.type == 'MESH'
+        ]
+
         # get source motion
         motion_dataset = np.random.choice(self.motion_dataset)
         print('sampling motions from {}/{}'.format(self.motion_path, motion_dataset))
@@ -1507,6 +1602,9 @@ class Blender_render():
         motion = np.random.choice(motion_files)
         print('loading motion {}'.format(motion))
 
+        # Preserve timeline length from the first character when loading more.
+        saved_frame_end = bpy.context.scene.frame_end
+
         # load smplx motion using smplx addon
         bpy.ops.object.smplx_add_animation(filepath=motion)
         smplx = bpy.context.selected_objects[0]
@@ -1515,20 +1613,23 @@ class Blender_render():
         # slow down the motion
         speed_scale = self.motion_speed[motion_dataset]
         bpy.context.scene.frame_end = int(bpy.context.scene.frame_end / speed_scale)
-        self.apply_num_frames_limit()
         for fcurve in smplx_skeleton.animation_data.action.fcurves:
             for keyframe in fcurve.keyframe_points:
                 keyframe.co[0] = keyframe.co[0] / speed_scale
 
+        if set_frame_end:
+            self.apply_num_frames_limit()
+        else:
+            bpy.context.scene.frame_end = saved_frame_end
 
         bpy.context.scene.rsl_retargeting_armature_source = smplx_skeleton
-        bpy.context.scene.rsl_retargeting_armature_target = self.skeleton
+        bpy.context.scene.rsl_retargeting_armature_target = skeleton
         bpy.ops.rsl.build_bone_list()
 
         print('mapping skeleton')
         for bone in bpy.context.scene.rsl_retargeting_bone_list:
             if bone.bone_name_source in mapping.keys():
-                if mapping[bone.bone_name_source] in self.skeleton.data.bones.keys():
+                if mapping[bone.bone_name_source] in skeleton.data.bones.keys():
                     bone.bone_name_target = mapping[bone.bone_name_source]
             else:
                 bone.bone_name_target = ''
@@ -1538,29 +1639,28 @@ class Blender_render():
         bpy.ops.rsl.retarget_animation()
         print('retargeting done')
 
-        # delete smplx
-        bpy.ops.object.select_all(action='DESELECT')
-        for obj in bpy.data.objects:
+        # delete smplx (and any leftover SMPLX datablocks from prior retargets).
+        # Use remove(do_unlink=True): select_set fails if an object is not in the
+        # current View Layer (common when loading multiple characters).
+        for obj in list(bpy.data.objects):
             if 'SMPLX' in obj.name:
-                obj.select_set(True)
-        smplx.select_set(True)
-        bpy.ops.object.delete()
+                bpy.data.objects.remove(obj, do_unlink=True)
 
         # post processing the motion to make it stand on the ground without interpenetration
         bpy.ops.object.select_all(action='DESELECT')
         # find root bone
         root_bone = None
-        for bone in self.skeleton.data.bones:
+        for bone in skeleton.data.bones:
             if bone.parent is None:
                 root_bone = bone
                 break
         z_pre = 0
         for f in range(bpy.context.scene.frame_start, bpy.context.scene.frame_end):
             bpy.context.scene.frame_set(f)
-            # get min z of the character
+            # get min z of this character only
             print('resolve interpenetration: frame {}'.format(f))
             min_z = 0
-            for character_part in self.assets_set:
+            for character_part in character_meshes:
                 character_part.select_set(True)
                 bounding_box = [character_part.matrix_world @ mathutils.Vector(corner) for corner in character_part.bound_box]
                 min_z = min(min_z, min([v[2] for v in bounding_box]))
@@ -1571,7 +1671,7 @@ class Blender_render():
                 z_pre = min_z
 
             bpy.ops.object.select_all(action='DESELECT')
-            self.skeleton.select_set(True)
+            skeleton.select_set(True)
             bpy.ops.object.mode_set(mode='POSE')
             root_bone.select = True
             bpy.context.object.data.bones.active = root_bone
@@ -1579,7 +1679,7 @@ class Blender_render():
             # replace keyframe
             bpy.context.active_pose_bone.keyframe_insert(data_path='location', frame=f)
             bpy.ops.object.mode_set(mode='OBJECT')
-        self.skeleton.select_set(False)
+        skeleton.select_set(False)
 
 
 
@@ -1824,7 +1924,9 @@ class Blender_render():
         scene_info = {'sensor_width': sensor_width, 'sensor_height': sensor_height, 'focal_length': focal,
                       'assets': ['background']}
         scene_info['assets'] += [x.data.name for x in self.assets_set]
-        scene_info['character'] = self.character_name
+        # List of character folder names (length == num people). Keep a string
+        # alias for older single-character consumers.
+        scene_info['character'] = list(self.character_names) if self.character_names else self.character_name
         if getattr(self, 'front_room_source', None):
             scene_info['front_room'] = self.front_room_source
         json.dump(scene_info, open(os.path.join(self.scratch_dir, 'scene_info.json'), 'w'))
@@ -2038,6 +2140,8 @@ if __name__ == "__main__":
     parser.add_argument('--force_num', type=int, default=3)
     parser.add_argument('--add_force', action='store_true', default=False)
     parser.add_argument('--num_assets', type=int, default=8)
+    parser.add_argument('--num_characters', type=int, default=3,
+                        help='Number of human characters to spawn (each with its own motion)')
     parser.add_argument('--use_gpu', action='store_true', default=False)
     parser.add_argument('--indoor', action='store_true', default=False)
     parser.add_argument('--views', type=int, default=1)
@@ -2070,6 +2174,7 @@ if __name__ == "__main__":
     use_front = not args.no_front_room
     renderer = Blender_render(scratch_dir=output_dir, render_engine=args.render_engine, use_gpu=args.use_gpu, character_path=args.character_root, motion_path=args.motion_root,
                               camera_path=args.camera_root, background_hdr_path=args.background_hdr_path, GSO_path=args.gso_root, num_assets=args.num_assets,
+                              num_characters=args.num_characters,
                               custom_scene=args.scene_root, use_indoor_cam=args.indoor, partnet_path=args.partnet_root, use_character=args.use_character,
                               add_force=args.add_force, force_step=args.force_step, force_interval=args.force_interval, force_num=args.force_num,
                               views=args.views, render_erp=args.render_erp, num_frames=args.num_frames,
