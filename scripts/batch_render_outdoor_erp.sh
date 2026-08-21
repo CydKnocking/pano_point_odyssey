@@ -9,7 +9,10 @@
 # Usage (from repo root or any cwd):
 #   bash scripts/batch_render_outdoor_erp.sh
 #   bash scripts/batch_render_outdoor_erp.sh --start 0 --count 100 --parallel 10
+#   bash scripts/batch_render_outdoor_erp.sh --no_front_room
 #   bash scripts/batch_render_outdoor_erp.sh --dry_run
+#
+# --no_front_room: skip 3D-FRONT room shell (open outdoor Plane + HDRI only).
 #
 # Ctrl+C / SIGTERM kills this script and the full worker process trees
 # (python → blender children), not only the parent shell.
@@ -30,6 +33,7 @@ COUNT=100
 PARALLEL=10
 DRY_RUN=0
 SKIP_EXISTING=1
+NO_FRONT_ROOM=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -38,9 +42,10 @@ while [[ $# -gt 0 ]]; do
     --count)        COUNT="$2"; shift 2 ;;
     --parallel)     PARALLEL="$2"; shift 2 ;;
     --no_skip)      SKIP_EXISTING=0; shift ;;
+    --no_front_room) NO_FRONT_ROOM=1; shift ;;
     --dry_run)      DRY_RUN=1; shift ;;
     -h|--help)
-      sed -n '2,18p' "$0"
+      sed -n '2,20p' "$0"
       exit 0
       ;;
     *)
@@ -54,6 +59,12 @@ END_IDX=$((START_IDX + COUNT - 1))
 LOG_DIR="${DATASET_ROOT}/_logs"
 mkdir -p "$DATASET_ROOT" "$LOG_DIR"
 
+if [[ "$NO_FRONT_ROOM" -eq 1 ]]; then
+  FRONT_ROOM_STATUS="off (--no_front_room)"
+else
+  FRONT_ROOM_STATUS="on (3D-FRONT shell)"
+fi
+
 echo "============================================================"
 echo "Repo:          $REPO_ROOT"
 echo "Dataset root:  $DATASET_ROOT"
@@ -61,6 +72,7 @@ echo "Sequences:     seq_$(printf '%05d' "$START_IDX") .. seq_$(printf '%05d' "$
 echo "Parallelism:   $PARALLEL jobs / round"
 echo "Rounds:        $(( (COUNT + PARALLEL - 1) / PARALLEL ))"
 echo "Skip existing: $SKIP_EXISTING"
+echo "Front room:    $FRONT_ROOM_STATUS"
 echo "Dry run:       $DRY_RUN"
 echo "============================================================"
 
@@ -170,7 +182,12 @@ run_one_seq() {
   # Propagate termination to children of this worker shell (python / blender).
   trap 'exit 143' INT TERM
 
-  # Same flags as scripts/render_outdoor.sh (3D-FRONT room + floor/wall/ceiling textures).
+  # Same flags as scripts/render_outdoor.sh; optional --no_front_room skips 3D-FRONT shell.
+  extra_args=()
+  if [[ "$NO_FRONT_ROOM" -eq 1 ]]; then
+    extra_args+=(--no_front_room)
+  fi
+
   if python export_annotation_human.py \
       --output_dir "$out_dir" \
       --rendering --use_gpu --render_erp \
@@ -181,9 +198,10 @@ run_one_seq() {
       --front_scene_root ./data/3d-front/3D-FRONT-TEST-SCENE \
       --num_assets 8 \
       --num_characters 3 \
-      --num_frames 300 \
+      --num_frames 100 \
       --exr --export_obj \
-      --export_tracking --sampling_points 5000 --sampling_scene_points 2000 \
+      --export_tracking --sampling_points 5000 --sampling_scene_points 2000 --sampling_room_points 2000 \
+      "${extra_args[@]}" \
       >>"$log_file" 2>&1; then
     echo "[DONE]  ${name}"
     echo "[DONE]  $(date -Is)  ${name}" >>"$log_file"

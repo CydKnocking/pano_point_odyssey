@@ -31,6 +31,23 @@ assets_keys = [key for key in assets_keys if
                    key].hide_render]
 scene_info = json.load(open(os.path.join(args.output_dir, 'scene_info.json'), 'r'))
 scene_info['assets'] = ['background'] + assets_keys
+
+# Resolve 3D-FRONT room shell meshes (walls / ceiling / room floor) for tracking.
+# Prefer meshes parented under FrontRoomRoot; fall back to scene_info list.
+room_assets = []
+root = bpy.data.objects.get('FrontRoomRoot')
+if root is not None:
+    room_assets = [
+        k for k in assets_keys
+        if bpy.data.objects[k].parent is not None
+        and bpy.data.objects[k].parent.name == 'FrontRoomRoot'
+    ]
+if not room_assets:
+    listed = scene_info.get('front_room_assets') or []
+    room_assets = [k for k in listed if k in assets_keys]
+scene_info['front_room_assets'] = room_assets
+print('front_room_assets', room_assets)
+
 obj_save_dir = os.path.join(args.output_dir, 'obj')
 if not os.path.exists(obj_save_dir):
     os.makedirs(obj_save_dir)

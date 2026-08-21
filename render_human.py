@@ -1929,6 +1929,11 @@ class Blender_render():
         scene_info['character'] = list(self.character_names) if self.character_names else self.character_name
         if getattr(self, 'front_room_source', None):
             scene_info['front_room'] = self.front_room_source
+        # Object names (cryptomatte / export_obj keys) for wall/ceiling/floor shell meshes.
+        room_objs = [o for o in (getattr(self, 'front_room_objs', None) or [])
+                     if o is not None and o.type == 'MESH']
+        if room_objs:
+            scene_info['front_room_assets'] = [o.name for o in room_objs]
         json.dump(scene_info, open(os.path.join(self.scratch_dir, 'scene_info.json'), 'w'))
 
         use_multiview = self.views > 1

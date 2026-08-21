@@ -258,6 +258,8 @@ if __name__ == '__main__':
     parser.add_argument('--cp_root', type=str, default='./results/robot_dome')
     parser.add_argument('--sampling_points', type=int, default=5000)
     parser.add_argument('--sampling_scene_points', type=int, default=1000)
+    parser.add_argument('--sampling_room_points', type=int, default=2000,
+                        help='Points sampled on 3D-FRONT room shell (walls/ceiling/floor) when present')
     parser.add_argument('--depth_max', type=float, default=500)
     parser.add_argument('--scale', type=float, default=10)
 
@@ -301,12 +303,26 @@ if __name__ == '__main__':
             i for i in assets
             if any(is_character_asset(i, c) for c in character_names)
         ]
-    obj_assets = [i for i in assets if i not in character_assets and i != 'background']
+    listed_room = scene_info.get('front_room_assets') or []
+    room_assets = [i for i in assets if i in listed_room]
+    # Prefix fallback for older / partially labeled scenes
+    if not room_assets:
+        room_assets = [i for i in assets if i.startswith('FrontRoom_')]
+    obj_assets = [
+        i for i in assets
+        if i not in character_assets and i not in room_assets and i != 'background'
+    ]
     character_sampling_num = args.sampling_points // len(character_assets) if character_assets else 0
     obj_sampling_num = args.sampling_points // len(obj_assets) if obj_assets else 0
-    print('character sampling num: {}, object sampling num: {}'.format(character_sampling_num, obj_sampling_num))
+    room_sampling_num = args.sampling_room_points // len(room_assets) if room_assets else 0
+    # With a room shell, Plane is under the room floor; skip synthetic y=0 ground points.
+    scene_sampling_num = 0 if room_assets else args.sampling_scene_points
+    print('character sampling num: {}, object sampling num: {}, room sampling num: {}'.format(
+        character_sampling_num, obj_sampling_num, room_sampling_num))
     print('character assets: ', character_assets)
     print('object assets: ', obj_assets)
+    print('room assets: ', room_assets)
+    print('plane/scene sampling points: {}'.format(scene_sampling_num))
     if obj_assets:
         print(args.sampling_points // len(obj_assets))
     pallette = plotting.hls_palette(len(assets) + 2)
@@ -377,7 +393,12 @@ if __name__ == '__main__':
                     uv_mask = np.logical_and(uv_mask, 0.995 * z[uv_idx_0] <= initial_depth[uv[:, 1] + delta_v, uv[:, 0] + delta_u])
 
             uv_idx = np.where(uv_mask)[0]
-            tracking_num = character_sampling_num if asset in character_assets else obj_sampling_num
+            if asset in character_assets:
+                tracking_num = character_sampling_num
+            elif asset in room_assets:
+                tracking_num = room_sampling_num
+            else:
+                tracking_num = obj_sampling_num
 
             if len(uv_idx) and max_points < len(uv_idx):
                 max_points = len(uv_idx)
@@ -397,6 +418,6 @@ if __name__ == '__main__':
         tracking_index_list.append(tracking_index)
 
 
-    tracking_results = tracking(args.cp_root, args.data_root, tracking_index_list, pallette, args.sampling_scene_points,
+    tracking_results = tracking(args.cp_root, args.data_root, tracking_index_list, pallette, scene_sampling_num,
                                 args.depth_max, args.scale, temporal_window=args.temporal_window, frame_num=args.save_num)
 

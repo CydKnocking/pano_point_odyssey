@@ -104,6 +104,8 @@ if __name__ == '__main__':
     parser.add_argument('--export_tracking',  default=False, action='store_true')
     parser.add_argument('--sampling_points', type=int, default=5000)
     parser.add_argument('--sampling_scene_points', type=int, default=1000)
+    parser.add_argument('--sampling_room_points', type=int, default=2000,
+                        help='Points on 3D-FRONT room shell (walls/ceiling/floor); unused if no front room')
     args = parser.parse_args()
 
 
@@ -156,6 +158,10 @@ if __name__ == '__main__':
         _run(erp_depth_script, 'convert_erp_depth')
 
     if args.export_tracking:
-        tracking_script = 'python -m utils.gen_tracking --data_root {} --cp_root {} --sampling_points {} --sampling_scene_points {}'.format(
-            args.output_dir, args.output_dir, args.sampling_points, args.sampling_scene_points)
+        tracking_script = (
+            'python -m utils.gen_tracking --data_root {} --cp_root {} '
+            '--sampling_points {} --sampling_scene_points {} --sampling_room_points {}'
+        ).format(
+            args.output_dir, args.output_dir,
+            args.sampling_points, args.sampling_scene_points, args.sampling_room_points)
         _run(tracking_script, 'gen_tracking')
